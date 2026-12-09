@@ -10,3 +10,14 @@
 !/viewer_style.py
 !/.streamlit/
 !/.streamlit/config.toml
+!/ag2viewer/
+!/ag2viewer/__init__.py
+!/ag2viewer/cache.py
+!/ag2viewer/charts.py
+!/ag2viewer/predict.py
+!/ag2viewer/run.py
+!/ag2viewer/detail.py
+!/ag2viewer/acquire.py
+!/tests/
+!/tests/test_viewer.py
+!/tests/test_detail.py

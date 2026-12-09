@@ -9,6 +9,11 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from ag2viewer.cache import Cache, cache_directory
+from ag2viewer.detail import Prediction
+from ag2viewer.acquire import acquire, raw_panel
+from ag2viewer.run import OUTPUTS
+from viewer_style import KINDS, variant_label
 from rna import show_rna
 from viewer_style import REF, ALT, INK, MUTED, LOSS, GRID, BAND
 
@@ -23,7 +28,7 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
     chrom, gene, strand = item["chromosome"], item["splice_gene"], item["strand"]
     start1, end1 = item["start"], item["end"]
     condition_label = item["condition_label"]
-    band = "Duplicated segment" if item["kind"]=="SV_DUP" else "Deletion"
+    band = variant_label(KINDS[item["kind"]])
     fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=.035,
                         row_heights=[.13, .14, .14, .13, .13, .13, .20])
     for row in range(1, 8):
@@ -131,11 +136,22 @@ header[data-testid="stHeader"]{background:white}
 @media(max-width:750px){.stMainBlockContainer{padding:4rem .9rem 1.5rem}.summaries{grid-template-columns:1fr;gap:6px}.summary{padding:8px 12px}}
 </style>""")
 def splicing_page():
-    show_joint_tracks(current)
+    pred = current.get("prediction")
+    if pred and not any(pred.status.get(n,(False,))[0] for n in OUTPUTS[1:]):
+        raw_panel(pred, OUTPUTS[1:])
+        return
+    if pred and "splice_id" not in current:
+        st.info("遺伝子別の統合図には、スプライシングスコアを含む summary と対応する GENCODE v46 注釈が必要です。")
+    else:
+        show_joint_tracks(current)
+    if pred:
+        raw_panel(pred, OUTPUTS[1:])
 
 
 def rna_page():
     show_rna(current)
+    if "prediction" in current:
+        raw_panel(current["prediction"], ["RNA_SEQ"])
 
 
 
@@ -191,9 +207,20 @@ def junction_card(label, ref, alt, location, *, usage=False):
 
 
 def show_joint_tracks(item):
-    case=item["case"]
-    frame,junctions=read_joint(item["tracks_directory"])
-    tx=json.loads((item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig"))[item["splice_id"]]
+    case=item.get("widget_id",item["case"])
+    pred=item.get("prediction")
+    if pred:
+        frame,junctions=pred.splice_frame(item)
+        tx=pred.transcripts.get(item["splice_id"],{})
+    else:
+        frame,junctions=read_joint(item["tracks_directory"])
+        tx=json.loads((item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig"))[item["splice_id"]]
+    if frame.empty:
+        st.info("この遺伝子は予測窓の範囲外です。")
+        return
+    missing = [name for name in TRACKS if frame[[name+"_REF",name+"_ALT"]].isna().all().all()]
+    if missing:
+        st.caption("対応する observed トラックが未取得または欠測です（"+", ".join(missing)+"）。")
     chrom,strand=item["chromosome"],item["strand"]
     gene=item["splice_gene"]
     st.subheader(f"{gene} のスプライシング予測")
@@ -226,9 +253,9 @@ def show_joint_tracks(item):
     labels=st.toggle("数値を図中に表示",value=True,key="splice_joint_labels")
     view=frame
     if scope=="変異周辺":
-        local=item["tracks_directory"]/"sv-region"
-        if (local/"tracks.npz").is_file():
-            view,regional_junctions=read_joint(local)
+        local=None if pred else item["tracks_directory"]/"sv-region"
+        if pred or (local/"tracks.npz").is_file():
+            view,regional_junctions=pred.splice_frame(item,region=True) if pred else read_joint(local)
             junctions=pd.concat([junctions,regional_junctions]).drop_duplicates(subset=["left","right"])
         else:
             view=frame.loc[item["start"]-110:item["end"]+110]
@@ -253,11 +280,12 @@ def show_joint_tracks(item):
     draw=display_points(view,[donor,acceptor,start-1,start,end,end+1])
     fig=tracks_figure(draw,annot,mode=="ALT − REF",labels,item,donor,acceptor)
     st.plotly_chart(fig,theme=None,width="stretch",config={"displaylogo":False,
-                    "toImageButtonOptions":{"filename":f"{case}_{gene}_splicing","scale":2}})
+                    "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing","scale":2}})
     st.caption("表示範囲に重なる接合のうち、各アレルのシグナルが0.5以上の弧をすべて表示。"
                "注目接合は、遺伝子範囲±90 bp内に両端があり、両アレルに値がある接合のうち絶対差最大の1組。"
                "遺伝子全体は予測窓の範囲内。広域描画では区画ごとに極値を保持。")
-    st.caption("重複区間の塩基別ALTは第1コピーを参照座標に表示。" if item["kind"]=="SV_DUP"
+    if item["kind"] in ("SV_DUP", "SV_DEL"):
+        st.caption("重複区間の塩基別ALTは第1コピーを参照座標に表示。" if item["kind"]=="SV_DUP"
                else "欠失区間に対応するALTの塩基別値は欠測。")
     panel=st.expander("接合の数値・塩基別予測の保存",key=f"splice_values_{case}",on_change="rerun")
     if panel.open:
@@ -272,23 +300,28 @@ def show_joint_tracks(item):
             st.caption("座標は1-basedのエクソン側の端。空欄は該当アレルの接合値が返っていないもの。")
             st.dataframe(jview.sort_values("ALT − REF",key=lambda s:s.abs(),ascending=False),hide_index=True)
             st.download_button("表示範囲の接合表を保存",jview.to_csv(sep="\t",index=False,na_rep="NA"),
-                               file_name=f"{case}_{gene}_junctions.tsv")
+                               file_name=f"{item['case']}_{gene}_junctions.tsv")
             st.download_button("表示範囲の1 bpデータを保存",view.to_csv(sep="\t",na_rep="NA"),
-                               file_name=f"{case}_{gene}_tracks.tsv")
+                               file_name=f"{item['case']}_{gene}_tracks.tsv")
 
 
-page = st.navigation([st.Page(rna_page, title="RNA_SEQ gene", default=True),
-                      st.Page(splicing_page, title="Splicing", url_path="splicing")], position="top")
+cache = Cache(cache_directory())
+def get_page():
+    acquire(cache, rna, splice)
 
-catalog_path = os.getenv("AG2_VIEWER_CATALOG")
-if not catalog_path:
-    st.info("表示するデータがありません。AG2_VIEWER_CATALOG に保存済みデータのカタログを指定して起動してください。")
+get = st.Page(get_page, title="Get prediction", default=True)
+rna = st.Page(rna_page, title="RNA_SEQ gene", url_path="rna")
+splice = st.Page(splicing_page, title="Splicing", url_path="splicing")
+page = st.navigation([get,rna,splice], position="top")
+if page.url_path == get.url_path:
+    page.run()
     st.stop()
 
+catalog_path = os.getenv("AG2_VIEWER_CATALOG")
+catalog = {}
 try:
-    path = Path(catalog_path).expanduser()
-    archive = json.loads(path.read_text(encoding="utf-8-sig"))
-    catalog = {}
+    path = Path(catalog_path).expanduser() if catalog_path else None
+    archive = json.loads(path.read_text(encoding="utf-8-sig")) if path else {"variants": []}
     for entry in archive["variants"]:
         case = entry["case"]
         if case in catalog or entry["kind"] not in ("SV_DEL", "SV_DUP"):
@@ -301,22 +334,30 @@ try:
         catalog[case] = item
 except (OSError, ValueError, KeyError, TypeError) as exc:
     st.error(f"カタログを読み込めませんでした。{exc}")
-    st.stop()
+for key, variant, condition in cache.library():
+    catalog[key, variant] = {"label": f"{variant}　·　{condition}　·　取得済み ({key[:8]})"}
 if not catalog:
-    st.info("カタログに表示対象の変異がありません。")
+    st.info("表示対象の変異がありません。Get prediction で予測を取得するか、保存済みカタログを設定してください。")
     st.stop()
 
 
 def case_label(case):
     item=catalog[case]
+    if "label" in item:
+        return item["label"]
     kind="重複" if item["kind"]=="SV_DUP" else "欠失"
     return (f"{item['splice_gene']}　·　{kind} {item['end']-item['start']+1:,} bp　·　"
             f"Splicing {item['splice']:.2f}　／　RNA {item['top_gene']} {item['lfc']:+.2f}　·　{case}")
 
 
+requested = st.session_state.pop("open_entry",None)
+desired = requested or st.session_state.get("last_entry")
+if desired in catalog and (requested or "joint_sv" not in st.session_state):
+    st.session_state.joint_sv = desired
 selected=st.selectbox("表示するSV（両画面共通）",list(catalog),format_func=case_label,key="joint_sv")
-current=catalog[selected]
+st.session_state.last_entry = selected
 try:
+    current = Prediction(cache,selected).item() if isinstance(selected,tuple) else catalog[selected]
     page.run()
 except (OSError, KeyError, ValueError, IndexError) as exc:
     st.error(f"保存済みデータを確認してください。{exc}")

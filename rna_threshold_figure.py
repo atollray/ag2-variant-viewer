@@ -14,7 +14,9 @@ def threshold_png(genes, chromosome, deletion, threshold, total, variant_type, c
     fig = Figure(figsize=(13,2.7+.54*n), dpi=160, facecolor="white")
     font = {"fontfamily":"DejaVu Sans"}
     fig.text(.036,.91,"RNA-seq · Genes above threshold",fontsize=12,color=INK,**font)
-    fig.text(.036,.835,f"{chromosome}:{left:,}–{right:,}   ·   {right-left+1:,} bp {kind.lower()}"
+    interval = (f"{chromosome}:{left:,}   ·   insertion breakpoint" if variant_type=="挿入点" else
+                f"{chromosome}:{left:,}–{right:,}   ·   {right-left+1:,} bp {kind.lower()}")
+    fig.text(.036,.835,f"{interval}"
              f"   ·   {condition_label} (observed)   ·   |LFC| ≥ {threshold:g}   ·   {n} of {total} genes",
              fontsize=9,color=MUTED,**font)
     bottom, top = .235,.73
@@ -36,7 +38,7 @@ def threshold_png(genes, chromosome, deletion, threshold, total, variant_type, c
         info.text(x,n,heading,ha=align,va="center",fontsize=10,color=MUTED,**font)
     for index,gene in enumerate(genes.itertuples()):
         y=n-1-index
-        overlap=max(0,min(right,gene.end1)-max(left,gene.start1)+1)
+        overlap=0 if variant_type=="挿入点" else max(0,min(right,gene.end1)-max(left,gene.start1)+1)
         for panel in (info,ax):
             panel.axhline(y+.52,color=GRID,lw=.7,zorder=1)
         for x,label,align in [(0,str(int(gene.rna_rank)),"left"),(.12,gene.gene_name,"left"),

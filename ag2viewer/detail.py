@@ -1,0 +1,194 @@
+"""Adapt saved SDK arrays to the reference-coordinate views used by prepared cases."""
+import io
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import streamlit as st
+
+from .run import EYE
+
+
+@dataclass(frozen=True)
+class Edit:
+    first: int       # first changed reference base, or the base after an insertion
+    ref_size: int
+    alt_size: int
+    inserted: str
+
+    def indices(self, positions, window_start, width):
+        ref = positions - window_start - 1
+        after = positions >= self.first + self.ref_size
+        alt = ref + after * (self.alt_size - self.ref_size)
+        valid = (alt >= 0) & (alt < width)
+        if self.ref_size != self.alt_size:
+            valid &= (positions < self.first) | after
+        return ref, alt, valid
+
+
+def changed_alleles(req):
+    left = 0
+    n = min(len(req.ref), len(req.alt))
+    while left < n and req.ref[left] == req.alt[left]:
+        left += 1
+    right = 0
+    while right < n-left and req.ref[-1-right] == req.alt[-1-right]:
+        right += 1
+    alt = req.alt[left:len(req.alt)-right]
+    return Edit(req.position + left, len(req.ref)-left-right, len(alt), alt)
+
+
+def variant_span(req, edit, fasta=None):
+    if edit.ref_size:
+        return ("SV_DEL" if not edit.alt_size else "REPLACEMENT",
+                edit.first, edit.first + edit.ref_size - 1)
+    anchor = edit.first - 1
+    if fasta and anchor >= edit.alt_size:
+        from pyfaidx import Fasta
+        with Fasta(str(fasta), as_raw=True, sequence_always_upper=True,
+                   build_index=False, rebuild=False) as reference:
+            seq = reference[req.chromosome]
+            if seq[req.position-1:req.position-1+len(req.ref)] != req.ref:
+                raise ValueError("FASTA の REF が run と一致しません。")
+            if seq[anchor-edit.alt_size:anchor] == edit.inserted:
+                return "SV_DUP", anchor-edit.alt_size+1, anchor
+    return "INSERTION", max(1, anchor), max(1, anchor)
+
+
+@st.cache_data(show_spinner=False, max_entries=32)
+def annotation(path, stamp, chrom, ids):
+    parts = []
+    with pa.memory_map(path, "r") as file:
+        reader = pa.ipc.open_file(file)
+        for i in range(reader.num_record_batches):
+            batch = reader.get_batch(i)
+            matching = batch.filter(pc.and_(pc.equal(batch["Chromosome"], chrom),
+                                          pc.is_in(batch["gene_id_nopatch"], value_set=pa.array(ids))))
+            if matching.num_rows:
+                parts.append(matching)
+    empty = pd.DataFrame(columns=["start1", "end1", "chromosome", "strand"])
+    if not parts:
+        return empty, {}
+    rows = pa.Table.from_batches(parts).to_pandas()
+    loci = rows.loc[rows.Feature=="gene", ["gene_id_nopatch","Chromosome","Start","End","Strand"]].copy()
+    loci.columns = ["gene_id","chromosome","start1","end1","strand"]
+    loci.start1 += 1
+    tx = {}
+    for (gene, transcript), exons in rows.loc[rows.Feature=="exon"].groupby(
+            ["gene_id_nopatch", "transcript_id"], observed=True):
+        tx.setdefault(gene, {})[transcript] = [(int(a)+1, int(b)) for a,b in
+            exons.sort_values("Start")[["Start","End"]].itertuples(index=False,name=None)]
+    return loci.set_index("gene_id"), tx
+
+
+class Prediction:
+    def __init__(self, cache, entry):
+        self.cache = cache
+        self.entry = entry
+        self.req, rows, self.threshold, path = cache.saved(entry)
+        self.edit = changed_alleles(self.req)
+        self.status = cache.status(self.req)
+        self.genes = pd.DataFrame(rows)
+        for col in ("rna_lfc","rna_rank","rna_record","splicing_observed","SPLICE_SITES","SPLICE_SITE_USAGE","SPLICE_JUNCTIONS"):
+            self.genes[col] = pd.to_numeric(self.genes.get(col), errors="coerce")
+        if "rna_rank" in self.genes and self.genes.rna_rank.isna().all():
+            self.genes["rna_rank"] = self.genes.rna_lfc.abs().rank(method="dense", ascending=False)
+        self.loci = pd.DataFrame()
+        self.transcripts = {}
+        path = path or os.environ.get("AG2_VIEWER_ANNOTATION")
+        if path and Path(path).is_file() and not self.genes.empty:
+            self.loci, self.transcripts = annotation(str(path), Path(path).stat().st_mtime_ns,
+                self.req.chromosome, tuple(sorted(set(self.genes.gene_id))))
+
+    def item(self):
+        kind, start, end = variant_span(self.req, self.edit, os.getenv("AG2_VIEWER_FASTA"))
+        item = dict(case=self.entry[1], widget_id=self.entry, prediction=self, kind=kind, start=start, end=end,
+                    chromosome=self.req.chromosome, condition_id=self.req.condition,
+                    condition_label="camera-type eye" if self.req.condition==EYE else self.req.condition,
+                    model=self.req.model, min_rna_abs_lfc=self.threshold, top_gene="—", lfc=np.nan)
+        rna = self.genes.dropna(subset=["rna_lfc"])
+        if not rna.empty:
+            g = rna.loc[rna.rna_lfc.abs().idxmax()]
+            item.update(top_gene=g.gene_name, lfc=g.rna_lfc)
+        splice = self.genes.dropna(subset=["splicing_observed"])
+        if not splice.empty:
+            g = splice.loc[splice.splicing_observed.idxmax()]
+            if g.gene_id in self.loci.index:
+                item.update(splice_gene=g.gene_name, splice_id=g.gene_id, splice=g.splicing_observed,
+                            strand=self.loci.loc[g.gene_id].strand, components=[g[c] for c in
+                            ("SPLICE_SITES","SPLICE_SITE_USAGE","SPLICE_JUNCTIONS")])
+        return item
+
+    def signals(self, name, filters, positions):
+        """Return exact observed tracks. Absent tracks stay missing in the detail view."""
+        arrays = {key+"_"+a: np.full(len(positions), np.nan) for key in filters for a in ("REF","ALT")}
+        available = self.status.get(name)
+        if not available or not available[0]:
+            return arrays
+        with np.load(io.BytesIO(self.cache.load(self.req,name)), allow_pickle=False) as data:
+            meta = json.loads(str(data["metadata"]))
+            for allele, info in meta["alleles"].items():
+                if info["resolution"] != 1 or info["interval"] != [self.req.chromosome,self.req.start,self.req.end]:
+                    raise ValueError("予測配列の座標または解像度を確認してください。")
+                matrix = data[allele]
+                ref, alt, valid = self.edit.indices(positions, self.req.start, len(matrix))
+                for key, fields in filters.items():
+                    col = track_column(info["tracks"], fields)
+                    if col is None:
+                        continue
+                    dst = arrays[key+"_"+allele]
+                    if allele=="REF":
+                        dst[:] = matrix[ref,col]
+                    else:
+                        dst[valid] = matrix[alt[valid],col]
+        return arrays
+
+    def coverage(self, pos, strand):
+        return self.signals("RNA_SEQ", {"rna_seq": {"strand":strand, "endedness":"paired", **ASSAY}}, pos)
+
+    def splice_frame(self, item, region=False):
+        locus = self.loci.loc[item["splice_id"]]
+        lo, hi = ((item["start"]-110, item["end"]+110) if region else (locus.start1-90,locus.end1+90))
+        pos = np.arange(max(lo,self.req.start+1), min(hi,self.req.end)+1, dtype=np.int64)
+        strand = item["strand"]
+        signals = self.signals("SPLICE_SITES",{t:{"strand":strand,"splice_site_type":t} for t in
+                                                ("donor","acceptor")},pos)
+        signals.update(self.signals("SPLICE_SITE_USAGE", {"splice_site_usage":{"strand":strand,**ASSAY}},pos))
+        signals.update(self.coverage(pos,strand))
+        frame = pd.DataFrame(signals,index=pd.Index(pos,name="position_1based"))
+        return frame, self.junctions(strand,lo,hi)
+
+    def junctions(self,strand,lo,hi):
+        rows = {}
+        name = "SPLICE_JUNCTIONS"
+        if self.status.get(name,(False,))[0]:
+            with np.load(io.BytesIO(self.cache.load(self.req,name)), allow_pickle=False) as data:
+                for allele, info in json.loads(str(data["metadata"]))["alleles"].items():
+                    col = track_column(info["tracks"],ASSAY)
+                    if col is None:
+                        continue
+                    for chrom, a, b, s, v in zip(data[allele+"_chromosome"], data[allele+"_start"],
+                            data[allele+"_end"]+1, data[allele+"_strand"], data[allele][:,col],strict=True):
+                        if chrom==self.req.chromosome and s==strand and max(self.req.start+1,lo)<=a<b<=min(self.req.end,hi):
+                            rows.setdefault((a,b),{})[allele] = float(v)
+        out = pd.DataFrame([dict(left=a,right=b, donor=a if strand=="+" else b,
+                            acceptor=b if strand=="+" else a, **pair) for (a,b),pair in sorted(rows.items())],
+                            columns=["left","right","donor","acceptor","REF","ALT"]).astype(float)
+        out["ALT − REF"] = out.ALT-out.REF
+        return out
+
+
+ASSAY = {"data_source":"encode","Assay title":"total RNA-seq"}
+
+
+def track_column(tracks, fields):
+    matches = [i for i,t in enumerate(tracks) if t.get("imputation_mode")=="observed"
+               and all(t.get(k)==v for k,v in fields.items())]
+    if len(matches)>1:
+        raise ValueError("複数のトラックが一致しました。個別トラックを確認してください。")
+    return matches[0] if matches else None

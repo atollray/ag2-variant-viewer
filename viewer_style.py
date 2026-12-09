@@ -11,4 +11,8 @@ BAND = "#E9EFF8"
 
 
 def variant_label(variant_type):
-    return {"欠失": "Deletion", "タンデム重複": "Tandem duplication"}[variant_type]
+    return {"欠失": "Deletion", "タンデム重複": "Tandem duplication",
+            "挿入点": "Insertion site", "置換": "Substitution"}[variant_type]
+
+
+KINDS = {"SV_DEL":"欠失", "SV_DUP":"タンデム重複", "INSERTION":"挿入点", "REPLACEMENT":"置換"}
