@@ -1,0 +1,12 @@
+# Allow only the public viewer and its documentation.
+*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/app.py
+!/requirements.txt
+!/rna.py
+!/rna_threshold_figure.py
+!/viewer_style.py
+!/.streamlit/
+!/.streamlit/config.toml

@@ -1,0 +1,229 @@
+"""RNA-seq score and coverage views for prepared structural variants."""
+import math
+import json
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+from rna_threshold_figure import threshold_png
+from viewer_style import REF, ALT, INK, MUTED, GAIN, LOSS, GRID, BAND, variant_label
+
+
+def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand):
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=.065,
+                        row_heights=[.11,.55,.34])
+    lo, hi = int(view.index.min()), int(view.index.max())
+    fig.add_trace(go.Scatter(x=[exons[0][0], exons[-1][1]], y=[0,0], mode="lines",
+                             line=dict(color=INK,width=1), hoverinfo="skip",showlegend=False),row=1,col=1)
+    for number,(start,end) in enumerate(exons,1):
+        fig.add_trace(go.Scatter(x=[start,end],y=[0,0],mode="lines",line=dict(color=INK,width=12),
+                                 hovertemplate=f"E{number if strand=='+' else len(exons)+1-number}　{start:,}–{end:,}<extra></extra>",
+                                 showlegend=False),row=1,col=1)
+        if min(end,hi)-max(start,lo) > (hi-lo)*.035:
+            fig.add_annotation(x=(max(start,lo)+min(end,hi))/2,y=0,text=f"E{number if strand=='+' else len(exons)+1-number}",
+                               showarrow=False,font=dict(color="white",size=10),row=1,col=1)
+    for name,color,dash in [("REF",REF,"solid"),("ALT",ALT,"dash")]:
+        fig.add_trace(go.Scatter(x=view.index,y=view["rna_seq_"+name],name=name,mode="lines",
+                                 line=dict(color=color,width=2,dash=dash),connectgaps=False,
+                                 hovertemplate=f"{name}　%{{y:.5f}}<extra></extra>"),row=2,col=1)
+    delta = view.rna_seq_ALT-view.rna_seq_REF
+    # Plotly closes filled polygons across gaps. Draw each retained span separately.
+    for _, span in delta.dropna().groupby(delta.isna().cumsum()):
+        for diff,color in [(span.clip(lower=0),GAIN),(span.clip(upper=0),LOSS)]:
+            fig.add_trace(go.Scatter(x=span.index,y=diff,mode="lines",line=dict(color=color,width=1.2),
+                                     fill="tozeroy",showlegend=False,hoverinfo="skip"),row=3,col=1)
+    fig.add_trace(go.Scatter(x=view.index,y=delta,mode="lines",line=dict(width=1,color=INK),
+                             name="ALT − REF",showlegend=False,connectgaps=False,
+                             hovertemplate="ALT − REF　%{y:+.5f}<extra></extra>"),row=3,col=1)
+    for row in (1,2,3):
+        fig.add_vrect(x0=deletion[0]-.5,x1=deletion[1]+.5,line_width=0,fillcolor=BAND,
+                      opacity=.65,layer="below",row=row,col=1)
+    fig.update_xaxes(range=[lo,hi],tickformat=",.0f",ticks="outside",showgrid=False)
+    fig.update_xaxes(title_text=f"{chromosome}　·　GRCh38　·　1-based (bp)",row=3,col=1)
+    fig.update_yaxes(fixedrange=True,gridcolor=GRID,zerolinecolor="#CFD3DB")
+    fig.update_yaxes(visible=False,range=[-1,1],row=1,col=1)
+    fig.update_yaxes(title_text="Coverage",rangemode="tozero",row=2,col=1)
+    fig.update_yaxes(title_text="ALT − REF",row=3,col=1)
+    if delta.isna().all():
+        fig.add_annotation(x=(lo+hi)/2,y=0,text="ALT and difference unavailable in this interval",
+                           showarrow=False,row=3,col=1)
+    fig.update_layout(title=dict(text=f"{symbol} · RNA-seq coverage · {transcript} ({strand})",
+                                 x=.012,font=dict(size=13,color=MUTED)),height=390,margin=dict(l=78,r=25,t=54,b=50),
+                      legend=dict(orientation="h",y=1.02,x=1,xanchor="right"),
+                      hovermode="x unified",paper_bgcolor="white",plot_bgcolor="white",
+                      font=dict(family="Arial, sans-serif",color=INK))
+    return fig
+
+
+def show_gene_position(gene, locus, deletion, variant_type="欠失"):
+    start, end = int(locus.start1), int(locus.end1)
+    left, right = deletion
+    overlap = min(right, end) - max(left, start) + 1
+    if overlap > 0:
+        relation = f"遺伝子範囲と {overlap:,} bp 重複"
+    else:
+        gap = max(start - right, left - end)
+        relation = f"最寄りの遺伝子端との座標差 {gap:,} bp"
+
+    st.markdown(f"**{gene.gene_name} と{variant_type}の位置関係**　·　{relation}")
+    st.caption(f"{locus.chromosome}:{start:,}–{end:,}（{locus.strand} 鎖）　／　"
+               f"{variant_type} {left:,}–{right:,}　／　GENCODE v46 · GRCh38 · 1-based")
+    fig = go.Figure()
+    variant_en = variant_label(variant_type)
+    for y, name, a, b, color in [(1, variant_en, left, right, ALT),
+                                  (0, gene.gene_name, start, end, REF)]:
+        fig.add_trace(go.Scatter(x=[a,b], y=[y,y], mode="lines",
+                                 line=dict(color=color,width=8), name=name,
+                                 hovertemplate=f"{name}　{a:,}–{b:,}<extra></extra>"))
+    # A point keeps a short variant visible at the scale of distant genes.
+    fig.add_trace(go.Scatter(x=[(left+right)/2], y=[1], mode="markers",
+                             marker=dict(color=ALT,size=9,symbol="diamond"), hoverinfo="skip"))
+    forward = locus.strand == "+"
+    fig.add_trace(go.Scatter(x=[end if forward else start], y=[0], mode="markers",
+                             marker=dict(color=REF,size=15,symbol="triangle-right" if forward else "triangle-left"),
+                             hovertemplate=f"Transcription direction · {locus.strand} strand<extra></extra>"))
+    lo, hi = min(start,left), max(end,right)
+    pad = max(20, (hi-lo)*.055)
+    fig.update_xaxes(range=[lo-pad,hi+pad], tickformat=",.0f", nticks=6, showgrid=True,
+                     gridcolor=GRID, fixedrange=True)
+    fig.update_yaxes(range=[-.55,1.55], tickvals=[0,1],ticktext=["Gene",variant_en],
+                     fixedrange=True, showgrid=False,zeroline=False)
+    fig.update_layout(height=125,margin=dict(l=112,r=22,t=5,b=28),showlegend=False,
+                      plot_bgcolor="white",paper_bgcolor="white", font=dict(color=INK))
+    st.plotly_chart(fig,theme=None,width="stretch",config={"displayModeBar":False})
+
+
+def show_rna(item):
+    st.html('<div class="mast">AlphaGenome 2　/　変異詳細</div>'
+            '<div class="hero"><span class="symbol">RNA_SEQ</span><span class="variant">遺伝子別スコア</span></div>')
+    case = item["case"]
+    example_dir = item["directory"]
+    summary = pd.read_csv(item["scores_file"], sep="\t", dtype={"input_id": str})
+    region = summary.loc[(summary.input_id == case) & (summary.requested_condition == item["condition_id"])]
+    region = region.dropna(subset=["rna_lfc"]).sort_values("rna_rank")
+    if region.empty:
+        st.info("この変異・条件の RNA_SEQ スコアは保存されていません。")
+        return
+    window, = region.scored_interval.unique()
+    deletion = (item["start"],item["end"])
+    chromosome = item["chromosome"]
+    variant_type = "タンデム重複" if item["kind"]=="SV_DUP" else "欠失"
+    loci_file = example_dir/"gene-loci.tsv"
+    st.caption(f"{chromosome}:{deletion[0]:,}–{deletion[1]:,}　·　{variant_type}　·　GRCh38　／　{item['condition_label']}")
+    threshold = item["min_rna_abs_lfc"]
+    loci = pd.read_csv(loci_file,sep="\t").set_index("gene_id")
+    passing = region.loc[region.rna_lfc.abs() >= threshold]
+    cutoff_label = f"閾値通過（{len(passing)}件）"
+    mode = st.radio("順位表の表示対象",[cutoff_label, f"全遺伝子（{len(region)}件）"],
+                    index=int(passing.empty),
+                    horizontal=True,key=f"rna_rank_mode_{case}")
+    filtered = mode==cutoff_label
+    shown = passing if filtered else region
+    if filtered:
+        if passing.empty:
+            st.info(f"{item['condition_label']} の {len(region)} 遺伝子のうち、|RNA_SEQ LFC| ≥ {threshold:g} の遺伝子は0件です。")
+            return
+        image_data = threshold_png(passing.join(loci,on="gene_id",validate="one_to_one"),
+                                   chromosome,deletion,threshold,len(region),variant_type,item["condition_label"])
+        st.image(image_data,width="stretch")
+        st.download_button("一覧と位置図をPNGで保存",image_data,
+                           file_name=f"{case}_RNA_SEQ_absLFC_ge_{threshold:g}.png",mime="image/png")
+    ranked = shown[["rna_rank", "gene_name", "gene_id", "rna_lfc"]]
+    st.caption(f"{len(ranked)} 遺伝子　·　同じ変異・予測窓・{item['condition_label']} の observed トラック　·　符号付き LFC の絶対値順")
+    st.caption(f"行をクリックすると、その遺伝子と{variant_type}の位置を下に表示します。")
+    selected_default = 0
+    event = st.dataframe(ranked, hide_index=True, height=min(375,38+35*len(ranked)), key=f"rna_gene_ranking_{case}_{filtered}",
+                         on_select="rerun", selection_mode="single-cell",
+                         selection_default={"selection":{"cells":[[selected_default,"gene_name"]]}}, column_config={
+        "rna_rank": st.column_config.NumberColumn("順位", format="%d"),
+        "gene_name": "遺伝子名", "gene_id": "Ensembl ID",
+        "rna_lfc": st.column_config.NumberColumn("RNA_SEQ LFC", format="%+.6f"),
+    })
+    gene = shown.iloc[selected_default]
+    if event.selection.cells:
+        row, _ = event.selection.cells[0]
+        gene = shown.iloc[row]
+        show_gene_position(gene,loci.loc[gene.gene_id],deletion,variant_type)
+    st.download_button("遺伝子別スコアをTSVで保存", ranked.to_csv(index=False, sep="\t"),
+                       file_name=f"{case}_RNA_SEQ_{'threshold' if filtered else 'all'}_scores.tsv", mime="text/tab-separated-values")
+    panel = st.expander(f"{gene.gene_name} の詳細 · RNA-seq 予測被覆",key=f"coverage_{case}_{gene.gene_id}",on_change="rerun")
+    if panel.open:
+        with panel:
+            show_region_coverage(example_dir, gene, loci.loc[gene.gene_id], deletion, window, case, variant_type, len(region), item["condition_label"])
+    with st.expander(f"スコアの計算方法・{gene.gene_name} の元レコード"):
+        st.markdown("RNA_SEQ は、遺伝子のエクソンを対象にした符号付きスコアです。"
+                    "公式の定義は $\\ln(\\mathrm{mean}(ALT)+0.001)-\\ln(\\mathrm{mean}(REF)+0.001)$ です。"
+                    "被覆図は predict_variant の予測を参照座標上に表示します。"
+                    "[公式のスコア定義](https://www.alphagenomedocs.com/variant_scoring.html)")
+        st.code(f"{gene.gene_id}  /  {gene.rna_track}\n{window}  /  {item['model']}  /  scores.tsv データ行 {int(gene.rna_record)}")
+
+
+
+def show_region_coverage(directory, gene, locus, deletion, window, case, variant_type, gene_count, condition_label):
+    transcripts = json.loads((directory/"transcripts.json").read_text(encoding="utf-8-sig"))[gene.gene_id]
+    c1,c2,c3=st.columns(3)
+    c1.metric("符号付き RNA_SEQ LFC",f"{gene.rna_lfc:+.5f}")
+    c2.metric("補正後の ALT/REF 比",f"{math.exp(gene.rna_lfc):.4f}")
+    c3.metric("同じ窓の順位",f"{int(gene.rna_rank)} / {gene_count}")
+    a,b=st.columns([1.3,1])
+    scope=b.radio("被覆の表示範囲",["遺伝子全体","変異周辺"],horizontal=True,key=f"coverage_scope_{case}_{gene.gene_id}")
+    tx = a.selectbox("表示する転写産物",sorted(transcripts),key=f"tx_{case}_{gene.gene_id}")
+    exons = transcripts[tx]
+    window_start, window_end = map(int, window.split(":")[1].split("-"))
+    lo = max(window_start+1, int(locus.start1)-90)
+    hi = min(window_end, int(locus.end1)+90)
+    left,right = deletion
+    gene_lo,gene_hi=lo,hi
+    if scope=="変異周辺":
+        plot_lo=max(window_start+1,left-110)
+        plot_hi=min(window_end,right+110)
+        lo,hi=min(lo,plot_lo),max(hi,plot_hi)
+    else:
+        plot_lo,plot_hi=lo,hi
+    pos = np.arange(lo,hi+1)
+    # Both allele arrays start at the same reference base. After the SV, ALT
+    # offsets advance by the inserted length or retreat by the deleted length.
+    ref_index = pos-1-window_start
+    is_dup = variant_type=="タンデム重複"
+    changed = (left<=pos)&(pos<=right)
+    size = right-left+1
+    alt_index = ref_index+(pos>right)*(size if is_dup else -size)
+    with np.load(directory/"observed-rna.npz") as saved:
+        ref = saved["REF"+locus.strand][ref_index]
+        native = saved["ALT"+locus.strand]
+        valid = (alt_index>=0)&(alt_index<len(native))
+        if not is_dup:
+            valid &= ~changed
+        alt = np.full(len(pos),np.nan)
+        alt[valid] = native[alt_index[valid]]
+    bases = pd.DataFrame({"rna_seq_REF":ref,"rna_seq_ALT":alt},index=pos)
+    # Bin only the figure, preserving deletion boundaries and full-resolution table values.
+    view=bases.loc[plot_lo:plot_hi]
+    width = math.ceil(len(view)/2400)
+    x=view.index.to_numpy()
+    segment = (x>=left).astype(int)+(x>right).astype(int)
+    chart = view.assign(position=x).groupby([segment,(x-plot_lo)//width]).mean().set_index("position")
+    bases=bases.loc[gene_lo:gene_hi]
+    st.plotly_chart(coverage_chart(chart,exons,tx,deletion,gene.gene_name,locus.chromosome,locus.strand),
+                    theme=None,width="stretch",config={"displaylogo":False,"toImageButtonOptions":{
+                        "filename":f"{case}_{gene.gene_id}_{tx}","scale":2}})
+    alignment = ("帯は重複元区間。ALTは第1コピーを参照座標に対応させ、挿入された第2コピーを除いて表示。"
+                 "予測窓外は欠測。" if is_dup else "薄青は欠失区間で、ALT は欠測。")
+    st.caption(f"{condition_label} · ENCODE total RNA-seq paired-end · observed · {locus.strand} 鎖。"
+               f"図は表示区間を最大 {width} bp ごとに平均。{alignment}")
+    rows = []
+    ordered = exons if locus.strand=="+" else list(reversed(exons))
+    for n,(start,end) in enumerate(ordered,1):
+        exon = bases.loc[start:end]
+        paired = exon.dropna()
+        rows.append({"エクソン":f"E{n}","開始":start,"終了":end,"全長 (bp)":end-start+1,
+                     "REF 塩基数":exon.rna_seq_REF.count(),"ALT 塩基数":len(paired),
+                     "REF 平均":exon.rna_seq_REF.mean(),"ALT 平均":paired.rna_seq_ALT.mean(),
+                     "共通塩基の平均差":(paired.rna_seq_ALT-paired.rna_seq_REF).mean()})
+    table = pd.DataFrame(rows)
+    st.caption("エクソン別平均は予測窓に含まれる1 bp値から各アレルで計算。両方の値がある塩基で平均差を算出。")
+    st.dataframe(table,hide_index=True)
+    st.download_button("エクソン別の値をTSVで保存",table.to_csv(index=False,sep="\t",na_rep="NA"),
+                       file_name=f"{case}_{tx}.tsv",mime="text/tab-separated-values")

@@ -1,0 +1,322 @@
+"""Browse prepared allele-specific RNA and splicing predictions."""
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+
+from rna import show_rna
+from viewer_style import REF, ALT, INK, MUTED, LOSS, GRID, BAND
+
+
+TRACKS = {"donor": "Donor probability", "acceptor": "Acceptor probability",
+          "splice_site_usage": "Splice site usage", "rna_seq": "RNA-seq coverage"}
+
+
+def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
+    # All tracks, exons and flanking junction coordinates use GRCh38 1-based positions.
+    first, last = int(bases.index.min()), int(bases.index.max())
+    chrom, gene, strand = item["chromosome"], item["splice_gene"], item["strand"]
+    start1, end1 = item["start"], item["end"]
+    condition_label = item["condition_label"]
+    band = "Duplicated segment" if item["kind"]=="SV_DUP" else "Deletion"
+    fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=.035,
+                        row_heights=[.13, .14, .14, .13, .13, .13, .20])
+    for row in range(1, 8):
+        fig.add_vrect(x0=start1-.5, x1=end1+.5, line_width=0,
+                      fillcolor=BAND, opacity=.85, layer="below",
+                      row=row, col=1, exclude_empty_subplots=False)
+    def mark(row, x, y, message, **style):
+        fig.add_annotation(row=row, col=1, x=x, y=y, text=message, showarrow=False, **style)
+
+    def row_title(row, title):
+        suffix = "" if row == 1 else str(row)
+        fig.add_annotation(xref="paper", x=-.018, yref=f"y{suffix} domain", y=.55,
+                           text=title, xanchor="right", showarrow=False, align="right",
+                           font=dict(size=13, color=INK))
+
+    row_title(1, "Transcripts<br>GENCODE v46")
+    for i, (name, exons) in enumerate(annotation["transcripts"].items()):
+        y = 1-i
+        fig.add_trace(go.Scatter(x=[exons[0][0], exons[-1][1]], y=[y,y], mode="lines",
+                                 line=dict(color=MUTED, width=1), hoverinfo="skip"), row=1, col=1)
+        for start, end in exons:
+            fig.add_trace(go.Scatter(x=[start,end], y=[y,y], mode="lines",
+                                     line=dict(color=INK, width=8), name=name,
+                                     hovertemplate=f"{name}<br>exon {start:,}–{end:,}<extra></extra>"),
+                          row=1, col=1)
+    fig.update_yaxes(range=[1.4-max(1,len(annotation["transcripts"])),1.6], visible=False, row=1, col=1)
+    for row, allele, color in [(2,"REF",REF), (3,"ALT",ALT)]:
+        row_title(row, f"{allele} junctions")
+        for junction in annotation["junctions"]:
+            start, end = sorted((junction["donor"],junction["acceptor"]))
+            value = junction[allele]
+            if value is None or end < first or start > last:
+                continue
+            center = (start+end)/2
+            if value >= .5:
+                t = np.linspace(0,1,101)
+                fig.add_trace(go.Scatter(x=start+t*(end-start), y=4*t*(1-t),
+                              mode="lines", line=dict(color=color,width=min(10,1.5+.16*value)),
+                              hovertemplate=f"{allele} · {value:.6f}<br>{junction['donor']:,} → {junction['acceptor']:,}<extra></extra>"),
+                              row=row,col=1)
+            if labels and first<=center<=last:
+                mark(row, center, 1.04 if value>=.5 else .16,
+                     f"<b>{value:.2f}</b>" if value>=.5 else f"{value:.6f}",
+                     yanchor="bottom", font=dict(color=color,size=12))
+        fig.update_yaxes(range=[-.12,1.7], visible=False, row=row,col=1)
+    for row,(key,title) in enumerate(TRACKS.items(),4):
+        row_title(row, title)
+        ref, alt = bases[key+"_REF"], bases[key+"_ALT"]
+        series = [("ALT − REF",alt-ref,LOSS,"solid")] if delta else [
+                  ("REF",ref,REF,"solid"),("ALT",alt,ALT,"dot")]
+        for name,values,color,dash in series:
+            fig.add_trace(go.Scatter(x=bases.index, y=values, mode="lines", name=name,
+                          line=dict(color=color,width=2 if name!="ALT" else 2.2,dash=dash),
+                          connectgaps=False,
+                          hovertemplate=f"{title} · {name}<br>{chrom}:%{{x:,.0f}}<br>%{{y:.6f}}<extra></extra>"),
+                          row=row,col=1)
+        points = {"donor":[donor], "acceptor":[acceptor], "splice_site_usage":[donor,acceptor]}
+        for pos in points.get(key,[]) if labels else []:
+            if pos not in bases.index or not np.isfinite(alt[pos]):
+                continue
+            y = alt[pos]-ref[pos] if delta else ref[pos]
+            s = f"{y:+.3f}" if delta else f"{ref[pos]:.3f} → {alt[pos]:.3f}"
+            fig.add_trace(go.Scatter(x=[pos], y=[y], mode="markers", marker=dict(
+                          color=LOSS if delta else REF,size=6), hoverinfo="skip"),row=row,col=1)
+            mark(row,pos,y,s,xanchor="right" if pos==donor else "left",
+                 xshift=-6 if pos==donor else 6, yanchor="bottom",
+                 font=dict(color=INK,size=11), bgcolor="rgba(255,255,255,.85)")
+        if key!="rna_seq":
+            fig.update_yaxes(range=[-1.05,1.1] if delta else [-.05,1.28],
+                             tickvals=[-1,0,1] if delta else [0,1],row=row,col=1)
+    fig.update_yaxes(showgrid=True,gridcolor=GRID,zerolinecolor="#CFD3DB",
+                     tickfont=dict(size=10,color=MUTED),fixedrange=True)
+    fig.update_xaxes(range=[first,last],showgrid=False, tickformat=",.0f",
+                     showexponent="none", tickfont=dict(size=11,color=MUTED))
+    fig.update_xaxes(title_text=f"{chrom}  ·  GRCh38  ·  1-based (bp)", row=7,col=1)
+    fig.update_layout(height=640,margin=dict(l=145,r=26,t=60,b=55),showlegend=False,
+                      title=dict(text=f"{gene} · Allele-specific tracks",x=.012,xanchor="left",y=.99,
+                                 font=dict(size=14,color=MUTED)),
+                      font=dict(family="Arial, sans-serif",color=INK),
+                      plot_bgcolor="white",paper_bgcolor="white",dragmode="zoom",
+                      hovermode="closest")
+    legend = (f'<span style="color:{REF}"><b>━ REF</b></span>   '
+              f'<span style="color:{ALT}"><b>┄ ALT</b></span>   '
+              f'■ {band} {start1:,}–{end1:,} · {condition_label} ({strand})')
+    if delta:
+        legend += f'   <span style="color:{LOSS}"><b>━ ALT − REF</b></span>'
+    fig.add_annotation(xref="paper",yref="paper",x=0,y=1,xanchor="left",yanchor="bottom",
+                       yshift=9,text=legend,showarrow=False,font=dict(size=12,color=MUTED))
+    return fig
+
+
+st.set_page_config(page_title="SV詳細 | アレル別トラック", layout="wide")
+st.html("""<style>
+header[data-testid="stHeader"]{background:white}
+.stMainBlockContainer{max-width:1290px;padding:4.4rem 3.4rem 3rem}
+.mast{border-top:1px solid #e6e8ee;padding-top:8px;color:#676c78;font:500 12px/1.45 Arial,sans-serif}
+.hero{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:2px 0}
+.symbol,.variant{font:600 18px/1.4 Arial,Meiryo,sans-serif;color:#31333f}
+.meta,.summary small{color:#656a76;font-size:12px}
+.summaries{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:4px 0 8px}
+.summary{background:#f7f8fb;border:1px solid #e6e8ef;border-radius:8px;padding:12px 16px;color:#31333f;font-size:14px}
+.summary strong{font:600 23px/1.5 Arial,sans-serif;font-variant-numeric:tabular-nums}
+.ref{color:#0068c9}.alt{color:#c22929}.arrow{color:#858994;font-size:16px;margin:0 7px}
+.stMain h3{font-size:1.1rem;font-weight:600}.stMain [data-testid="stCaptionContainer"] p{color:#656a76;font-size:.78rem;line-height:1.45}
+@media(max-width:750px){.stMainBlockContainer{padding:4rem .9rem 1.5rem}.summaries{grid-template-columns:1fr;gap:6px}.summary{padding:8px 12px}}
+</style>""")
+def splicing_page():
+    show_joint_tracks(current)
+
+
+def rna_page():
+    show_rna(current)
+
+
+
+
+@st.cache_data
+def read_joint(src):
+    with np.load(src/"tracks.npz") as data:
+        frame = pd.DataFrame({k:data[k] for k in data.files if k!="pos"},index=data["pos"])
+    frame.index.name="position_1based"
+    junctions=pd.DataFrame(json.loads((src/"junctions.json").read_text(encoding="utf-8-sig")),
+                           columns=["left","right","donor","acceptor","REF","ALT"]).astype(
+                               {"left":"int64","right":"int64","donor":"int64","acceptor":"int64","REF":"float64","ALT":"float64"})
+    junctions["ALT − REF"]=junctions.ALT-junctions.REF
+    return frame,junctions
+
+
+def display_points(frame, anchors):
+    # Keep actual genomic positions, including extrema of each basewise track
+    # and of its signed change. The full-resolution table is used for export.
+    if len(frame)<=8000:
+        return frame
+    values=frame.copy()
+    for key in TRACKS:
+        values[key+"_delta"]=values[key+"_ALT"]-values[key+"_REF"]
+    bins=np.arange(len(frame))//int(np.ceil(len(frame)/400))
+    # An all-missing bin keeps a missing point from the original frame.
+    minima=values.fillna(np.inf).groupby(bins).idxmin()
+    maxima=values.fillna(-np.inf).groupby(bins).idxmax()
+    indices=np.concatenate([minima.to_numpy().ravel(),maxima.to_numpy().ravel()])
+    keep=set(indices[np.isfinite(indices)].astype(int))
+    keep.update(v for v in anchors if v in frame.index)
+    keep.update([frame.index[0],frame.index[-1]])
+    return frame.loc[sorted(keep)]
+
+
+def junction_card(label, ref, alt, location, *, usage=False):
+    def render(value, allele):
+        if pd.isna(value):
+            return "欠測"
+        if usage:
+            return f"{value:.2%}"
+        return f"{value:.6f}" if allele=="ALT" or abs(value)<.01 else f"{value:.3f}"
+
+    change=""
+    if pd.notna(ref) and pd.notna(alt):
+        if usage:
+            change=f"　·　{(alt-ref)*100:+.2f} ポイント"
+        elif ref>0:
+            change=f"　·　{(alt/ref-1):+.3%}"
+    return (f'<div class="summary">{label}<br><strong><span class="ref">{render(ref,"REF")}</span>'
+            f'<span class="arrow">→</span><span class="alt">{render(alt,"ALT")}</span></strong>'
+            f'<br><small>{location}{change}</small></div>')
+
+
+def show_joint_tracks(item):
+    case=item["case"]
+    frame,junctions=read_joint(item["tracks_directory"])
+    tx=json.loads((item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig"))[item["splice_id"]]
+    chrom,strand=item["chromosome"],item["strand"]
+    gene=item["splice_gene"]
+    st.subheader(f"{gene} のスプライシング予測")
+    st.caption(f"{chrom}:{item['start']:,}–{item['end']:,}　·　GRCh38　·　{item['condition_label']}　·　{strand} 鎖")
+    c1,c2,c3=st.columns(3)
+    c1.metric("遺伝子別の統合スプライシング最大値",f"{item['splice']:.3f}")
+    c2.metric("同じSVの最大 |LFC| 遺伝子",item["top_gene"])
+    c3.metric("その遺伝子の RNA_SEQ LFC",f"{item['lfc']:+.3f}")
+    sites,usage,junc=item["components"]
+    st.caption(f"{gene} の成分　部位 {sites:.3f}　／　使用率 {usage:.3f}　／　接合 {junc:.3f}。統合値 = 部位 + 使用率 + 接合 / 5。")
+    paired=junctions.dropna(subset=["ALT − REF"]).copy()
+    # Choose the largest paired absolute change; a missing junction has no delta.
+    focus=paired.loc[paired["ALT − REF"].abs().idxmax()] if len(paired) else None
+    donor=int(focus.donor) if focus is not None else None
+    acceptor=int(focus.acceptor) if focus is not None else None
+    if focus is not None:
+        cards=[junction_card("注目接合のシグナル",focus.REF,focus.ALT,"REF → ALT")]
+        for label,pos in [("Donor 使用率",donor),("Acceptor 使用率",acceptor)]:
+            cards.append(junction_card(label,frame.at[pos,"splice_site_usage_REF"],
+                                       frame.at[pos,"splice_site_usage_ALT"],f"{chrom}:{pos:,}",usage=True))
+        st.html('<div class="summaries">'+"".join(cards)+'</div>')
+    else:
+        st.caption("両アレルで比較できる接合がありません。")
+    a,b=st.columns([1.3,1])
+    options=sorted(tx)
+    transcripts=a.multiselect("転写産物（GENCODE v46）",options,default=options[:2],
+                              key=f"splice_tx_multi_{case}")
+    scope=b.radio("表示範囲",["遺伝子全体","注目部位周辺","変異周辺"],horizontal=True,key=f"splice_scope_{case}")
+    mode=st.segmented_control("塩基別トラック",["REF / ALT","ALT − REF"],default="REF / ALT",key="splice_joint_mode")
+    labels=st.toggle("数値を図中に表示",value=True,key="splice_joint_labels")
+    view=frame
+    if scope=="変異周辺":
+        local=item["tracks_directory"]/"sv-region"
+        if (local/"tracks.npz").is_file():
+            view,regional_junctions=read_joint(local)
+            junctions=pd.concat([junctions,regional_junctions]).drop_duplicates(subset=["left","right"])
+        else:
+            view=frame.loc[item["start"]-110:item["end"]+110]
+    elif scope=="注目部位周辺":
+        if focus is not None:
+            l,r=int(focus.left),int(focus.right)
+        else:
+            diff=(frame.splice_site_usage_ALT-frame.splice_site_usage_REF).abs().dropna()
+            l=r=int(diff.idxmax()) if len(diff) else int(frame.index[len(frame)//2])
+        view=frame.loc[l-250:r+250]
+    if view.empty:
+        st.info("この範囲の塩基別予測は保存されていません。")
+        return
+    jview=junctions[(junctions.right>=view.index.min())&(junctions.left<=view.index.max())]
+    shown=jview.loc[jview[["REF","ALT"]].ge(.5).any(axis=1)]
+    if focus is not None:
+        matching=jview[(jview.donor==donor)&(jview.acceptor==acceptor)]
+        shown=pd.concat([shown,matching]).drop_duplicates(subset=["left","right"])
+    annot={"transcripts":{t:tx[t] for t in transcripts},
+           "junctions":shown.astype(object).where(shown.notna(),None).to_dict("records")}
+    start,end=item["start"],item["end"]
+    draw=display_points(view,[donor,acceptor,start-1,start,end,end+1])
+    fig=tracks_figure(draw,annot,mode=="ALT − REF",labels,item,donor,acceptor)
+    st.plotly_chart(fig,theme=None,width="stretch",config={"displaylogo":False,
+                    "toImageButtonOptions":{"filename":f"{case}_{gene}_splicing","scale":2}})
+    st.caption("表示範囲に重なる接合のうち、各アレルのシグナルが0.5以上の弧をすべて表示。"
+               "注目接合は、遺伝子範囲±90 bp内に両端があり、両アレルに値がある接合のうち絶対差最大の1組。"
+               "遺伝子全体は予測窓の範囲内。広域描画では区画ごとに極値を保持。")
+    st.caption("重複区間の塩基別ALTは第1コピーを参照座標に表示。" if item["kind"]=="SV_DUP"
+               else "欠失区間に対応するALTの塩基別値は欠測。")
+    panel=st.expander("接合の数値・塩基別予測の保存",key=f"splice_values_{case}",on_change="rerun")
+    if panel.open:
+        with panel:
+            pos=st.number_input(f"参照座標（{chrom}、1-based）",min_value=int(view.index.min()),
+                                max_value=int(view.index.max()),value=donor if donor in view.index else int(view.index.min()),
+                                step=1,key=f"splice_position_{case}_{scope}")
+            values=pd.DataFrame({a:[view.at[pos,k+"_"+a] for k in TRACKS] for a in ["REF","ALT"]},
+                                index=list(TRACKS.values()))
+            values["ALT − REF"]=values.ALT-values.REF
+            st.dataframe(values.style.format("{:.6f}",na_rep="欠測"))
+            st.caption("座標は1-basedのエクソン側の端。空欄は該当アレルの接合値が返っていないもの。")
+            st.dataframe(jview.sort_values("ALT − REF",key=lambda s:s.abs(),ascending=False),hide_index=True)
+            st.download_button("表示範囲の接合表を保存",jview.to_csv(sep="\t",index=False,na_rep="NA"),
+                               file_name=f"{case}_{gene}_junctions.tsv")
+            st.download_button("表示範囲の1 bpデータを保存",view.to_csv(sep="\t",na_rep="NA"),
+                               file_name=f"{case}_{gene}_tracks.tsv")
+
+
+page = st.navigation([st.Page(rna_page, title="RNA_SEQ gene", default=True),
+                      st.Page(splicing_page, title="Splicing", url_path="splicing")], position="top")
+
+catalog_path = os.getenv("AG2_VIEWER_CATALOG")
+if not catalog_path:
+    st.info("表示するデータがありません。AG2_VIEWER_CATALOG に保存済みデータのカタログを指定して起動してください。")
+    st.stop()
+
+try:
+    path = Path(catalog_path).expanduser()
+    archive = json.loads(path.read_text(encoding="utf-8-sig"))
+    catalog = {}
+    for entry in archive["variants"]:
+        case = entry["case"]
+        if case in catalog or entry["kind"] not in ("SV_DEL", "SV_DUP"):
+            raise ValueError("変異 ID の重複、または未対応の変異種別です。")
+        item = dict(entry)
+        for field in ("directory", "tracks_directory", "scores_file"):
+            item[field] = path.parent / entry[field]
+        for field in ("condition_id", "condition_label", "model", "min_rna_abs_lfc"):
+            item[field] = archive[field]
+        catalog[case] = item
+except (OSError, ValueError, KeyError, TypeError) as exc:
+    st.error(f"カタログを読み込めませんでした。{exc}")
+    st.stop()
+if not catalog:
+    st.info("カタログに表示対象の変異がありません。")
+    st.stop()
+
+
+def case_label(case):
+    item=catalog[case]
+    kind="重複" if item["kind"]=="SV_DUP" else "欠失"
+    return (f"{item['splice_gene']}　·　{kind} {item['end']-item['start']+1:,} bp　·　"
+            f"Splicing {item['splice']:.2f}　／　RNA {item['top_gene']} {item['lfc']:+.2f}　·　{case}")
+
+
+selected=st.selectbox("表示するSV（両画面共通）",list(catalog),format_func=case_label,key="joint_sv")
+current=catalog[selected]
+try:
+    page.run()
+except (OSError, KeyError, ValueError, IndexError) as exc:
+    st.error(f"保存済みデータを確認してください。{exc}")
