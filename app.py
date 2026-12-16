@@ -153,8 +153,14 @@ header[data-testid="stHeader"]{background:white}
 .summary{background:#f7f8fb;border:1px solid #e6e8ef;border-radius:8px;padding:12px 16px;color:#31333f;font-size:14px}
 .summary strong{font:600 23px/1.5 Arial,sans-serif;font-variant-numeric:tabular-nums}
 .splice-head,.site-values,.site-title{display:flex;align-items:baseline;justify-content:space-between;gap:4px 12px;flex-wrap:wrap}
-.splice-head strong{font-size:19px}.splice-score,.site-title small{font-size:13px;color:#656a76}
-.site-title{margin:12px 0 6px;font-size:14px}
+.splice-head strong{font-size:19px}
+.splice-score{display:flex;align-items:baseline;gap:3px 18px;flex-wrap:wrap;font-size:15px;color:#525764;font-variant-numeric:tabular-nums}
+.splice-score span{white-space:nowrap}
+.splice-score .total{color:#31333f;font-weight:600;border-right:1px solid #d6dae2;padding-right:18px}
+.splice-score b{font-size:16px;font-weight:500;color:#31333f;margin-left:4px}
+.splice-score .total b{font-size:20px;font-weight:700}
+.site-title{margin:10px 0 5px;font-size:12px;font-weight:400;color:#656a76}
+@media(max-width:500px){.splice-score{column-gap:12px}.splice-score .total{width:100%;border:0}}
 .site-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .site-card{padding:10px 13px}.site-card b{font:600 15px Arial,sans-serif}
 .site-values{gap:0 6px;font:14px Arial,sans-serif;font-variant-numeric:tabular-nums}
@@ -273,12 +279,13 @@ def show_joint_tracks(item):
     extent = "遺伝子内の保存範囲のみ" if partial else "遺伝子内"
     st.html(
         f'<div class="splice-head"><strong>{escape(gene)}　スプライシング予測</strong>'
-        f'<span class="splice-score">統合スコア <b>{item["splice"]:.3f}</b>　｜　'
-        f'部位 {sites:.3f}　 使用率 {usage:.3f}　 接合 {junc:.3f}</span></div>'
+        f'<div class="splice-score"><span class="total">統合スコア <b>{item["splice"]:.3f}</b></span>'
+        f'<span>部位 <b>{sites:.3f}</b></span><span>使用率 <b>{usage:.3f}</b></span>'
+        f'<span>接合 <b>{junc:.3f}</b></span></div></div>'
         f'<div class="meta">{escape(chrom)}:{item["start"]:,}–{item["end"]:,}　·　GRCh38　·　'
         f'{escape(item["condition_label"])}　·　{escape(strand)} 鎖</div>'
-        f'<div class="site-title"><b>部位確率の最大変化（{extent}）</b>'
-        '<small>ALT − REF　·　両アレルを比較できる塩基のみ</small></div>'
+        f'<div class="site-title"><span>部位確率の最大変化（{extent}）</span>'
+        '<span>ALT − REF　·　両アレルを比較できる塩基のみ</span></div>'
         '<div class="site-cards">'+''.join(change_card(c, chrom) for c in changes)+'</div>')
     # Keep the focus anchored to the original gene neighborhood as the display expands.
     focus_lo, focus_hi = int(locus.start1) - 90, int(locus.end1) + 90
