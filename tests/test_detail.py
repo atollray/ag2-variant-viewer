@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from ag2viewer.axis import TrackAxis, variant_bounds
-from ag2viewer.junctions import PEAK, layout_junctions
+from ag2viewer.junctions import AUTO_HEIGHT, PEAK, layout_junctions
 from ag2viewer.cache import Cache
 from ag2viewer.detail import Prediction, changed_alleles, display_bounds, extend_tracks, track_column, variant_span
 from ag2viewer.predict import archive
@@ -107,7 +107,8 @@ class DetailTests(unittest.TestCase):
     def test_shared_upward_log_scale_and_independent_captions(self):
         axis = TrackAxis(100,20)
         junctions = [dict(donor=100-i,acceptor=200+i,REF=0.5+i,ALT=12.5-i) for i in range(13)]
-        rows, height, _ = layout_junctions(junctions,axis,1,300,12.5,True)
+        rows, height, _, shown, total = layout_junctions(junctions,axis,1,300,12.5,"all")
+        self.assertEqual((shown, total), (13, 13))
         arcs, captions = rows["REF"]
         self.assertEqual(len(arcs),13)
         self.assertEqual(len(captions),13)
@@ -117,8 +118,48 @@ class DetailTests(unittest.TestCase):
         self.assertEqual([a[2] for a in arcs], [a[2] for a in reversed(rows["ALT"][0])])
         self.assertEqual(len(set((x,y) for *_,x,y in captions)),13)
         self.assertGreater(height,max(c[-1] for c in captions)+16)
-        zoom,_,_ = layout_junctions(junctions,axis,80,240,12.5,False)
+        zoom,_,_,_,_ = layout_junctions(junctions,axis,80,240,12.5,"none")
         self.assertEqual(zoom["REF"],(arcs,[]))
+
+    def test_auto_recomputes_for_scope_and_keeps_all_arcs(self):
+        junctions = [dict(donor=100+i*5, acceptor=104+i*5, REF=12., ALT=11.) for i in range(12)]
+        def layout(mode, end):
+            return layout_junctions(junctions, TrackAxis(), 95, end, 12., mode)
+
+        auto, height, _, shown, total = layout("auto", 10000)
+        full, _, _, count, _ = layout("all", 10000)
+        off, _, _, _, _ = layout("none", 10000)
+        self.assertEqual(count, total)
+        self.assertEqual(total, 12)
+        self.assertLess(shown, total)
+        self.assertLessEqual(height, AUTO_HEIGHT)
+        for allele in ("REF","ALT"):
+            self.assertEqual(full[allele][0], auto[allele][0])
+            self.assertEqual(off[allele], (full[allele][0], []))
+            self.assertEqual(len(full[allele][1]), total)
+            self.assertEqual(len(auto[allele][1]), shown)
+        self.assertEqual(layout("auto", 165), layout("all", 165))
+        self.assertEqual(layout("auto", 165)[3], total)
+        self.assertEqual(layout("auto", 10000)[0], auto)
+
+    def test_dense_auto_prioritizes_focus_then_difference_and_keeps_pairs(self):
+        junctions = [dict(donor=100+i, acceptor=200-i, REF=10., ALT=10.+i/10) for i in range(10)]
+        rows, _, _, shown, _ = layout_junctions(junctions, TrackAxis(), 1, 300, 11., "auto",
+                                               focus=(101,199))
+        self.assertEqual(shown, 2)
+        self.assertEqual([c[2] for c in rows["ALT"][1]], ["10.10", "10.90"])
+        self.assertEqual(len(rows["REF"][1]), shown)
+
+    def test_auto_preserves_missing_allele_and_small_partner(self):
+        junctions = [dict(donor=40+i,acceptor=100-i,REF=4.,ALT=4.) for i in range(12)]
+        junctions.extend([dict(donor=300,acceptor=310,REF=None,ALT=2.),
+                          dict(donor=490,acceptor=510,REF=2.,ALT=.02)])
+        rows, height, _, shown, total = layout_junctions(junctions, TrackAxis(), 1, 600, 4., "auto")
+        self.assertLess(shown, total)
+        self.assertLessEqual(height, AUTO_HEIGHT)
+        self.assertFalse(any(c[0]==305 for c in rows["REF"][1]))
+        self.assertTrue(any(c[0]==305 and c[2]=="2.00" for c in rows["ALT"][1]))
+        self.assertTrue(any(c[0]==500 and c[2]=="0.020000" and c[4]<0 for c in rows["ALT"][1]))
 
     def test_tandem_source_requires_matching_reference(self):
         from pyfaidx import Fasta

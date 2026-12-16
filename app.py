@@ -10,7 +10,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from ag2viewer.axis import TrackAxis, variant_bounds
-from ag2viewer.junctions import MIN_SIGNAL, draw_junctions, layout_junctions
+from ag2viewer.junctions import MIN_SIGNAL, PNG_WIDTH, draw_junctions, layout_junctions
 from ag2viewer.cache import Cache, cache_directory
 from ag2viewer.detail import Prediction, display_bounds, extend_tracks
 from ag2viewer.acquire import acquire, raw_panel
@@ -24,13 +24,14 @@ TRACKS = {"donor": "Donor probability", "acceptor": "Acceptor probability",
           "splice_site_usage": "Splice site usage", "rna_seq": "RNA-seq coverage"}
 
 
-def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor, axis, maximum):
+def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, axis, maximum):
     first, last = int(bases.index.min()), int(bases.index.max())
     chrom, gene, strand = item["chromosome"], item["splice_gene"], item["strand"]
     start1, end1 = item["start"], item["end"]
     condition_label = item["condition_label"]
     band = variant_label(KINDS[item["kind"]])
-    rows, row_height, below = layout_junctions(annotation["junctions"], axis, first, last, maximum, labels)
+    rows, row_height, below, labeled, total = layout_junctions(
+        annotation["junctions"], axis, first, last, maximum, label_mode, focus=(donor, acceptor))
     heights = [54, row_height, row_height, 60, 60, 60, 85]
     plot_height = sum(heights) + 6*14
     fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=14/plot_height,
@@ -74,7 +75,7 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor, axis,
                           hovertemplate=f"{title} · {name}<br>{chrom}:{coordinate}<br>%{{y:.6f}}<extra></extra>"),
                           row=row,col=1)
         points = {"donor":[donor], "acceptor":[acceptor], "splice_site_usage":[donor,acceptor]}
-        for pos in points.get(key,[]) if labels else []:
+        for pos in points.get(key,[]) if label_mode != "none" else []:
             if pos is None:
                 continue
             pos = axis.x(pos)
@@ -114,7 +115,11 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor, axis,
                            yshift=30,text=note,showarrow=False,font=dict(size=11,color=MUTED))
     fig.add_annotation(xref="paper",yref="paper",x=0,y=1,xanchor="left",yanchor="bottom",
                        yshift=9,text=legend,showarrow=False,font=dict(size=12,color=MUTED))
-    return fig
+    if labeled < total:
+        fig.add_annotation(xref="paper", yref="paper", x=1, y=1, xanchor="right", yanchor="bottom",
+                           yshift=9, text=f"Junction labels: {labeled} of {total} · all eligible arcs shown",
+                           showarrow=False, font=dict(size=11, color=MUTED))
+    return fig, labeled, total
 
 
 st.set_page_config(page_title="SV詳細 | アレル別トラック", layout="wide")
@@ -264,7 +269,10 @@ def show_joint_tracks(item):
     with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
         mode = st.segmented_control("塩基別トラック", ["REF / ALT", "ALT − REF"],
                                     default="REF / ALT", key="splice_joint_mode")
-        labels = st.toggle("数値を図中に表示", value=True, key="splice_joint_labels")
+        label_modes = {"自動": "auto", "すべて": "all", "なし": "none"}
+        label_choice = st.segmented_control("数値表示", list(label_modes), default="自動", required=True,
+                                            key="splice_joint_label_mode",
+                                            help="自動では表示範囲ごとに配置を計算し、密集時だけ接合の数値を絞ります。弧は全件残ります。")
     if focus is not None:
         left, right = int(focus.left), int(focus.right)
     else:
@@ -308,10 +316,13 @@ def show_joint_tracks(item):
     if axis.size:
         anchors.extend([axis.anchor, axis.anchor+1, axis.anchor+axis.size, axis.x(axis.anchor+1)])
     draw = display_points(expanded, anchors, axis)
-    fig = tracks_figure(draw, annot, mode=="ALT − REF", labels, item, donor, acceptor, axis, maximum)
+    fig, labeled, total = tracks_figure(draw, annot, mode=="ALT − REF", label_modes[label_choice],
+                                        item, donor, acceptor, axis, maximum)
     st.plotly_chart(fig,theme=None,width="stretch",config={"displaylogo":False,
                     "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing",
-                                            "width":1200,"height":fig.layout.height,"scale":2}})
+                                            "width":PNG_WIDTH,"height":fig.layout.height,"scale":2}})
+    if labeled < total:
+        st.caption(f"接合の数値は {total} 組中 {labeled} 組を表示。注目接合と、REF・ALTの差が大きい接合を優先しています。")
     st.caption("弧の高さは log(1 + シグナル)。REF・ALTと3つの表示範囲で尺度を共通にし、数値は元の値を表示。"
                "表示範囲に重なる接合のうち、各アレルのシグナルが0.5以上の弧をすべて表示。"
                "弧の下の数値は0.5未満の値。注目接合は、遺伝子範囲±90 bp内に両端があり、両アレルに値がある接合のうち絶対差最大の1組。"

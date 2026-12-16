@@ -12,18 +12,28 @@ PEAK = 96
 BASE_HEIGHT = 133
 
 
-def label_positions(labels, first, last):
-    """Reserve non-overlapping text boxes. Only the captions can move."""
-    width = 780
+# Reserve the same horizontal space as the PNG export, excluding its margins.
+PNG_WIDTH = 1200
+PLOT_WIDTH = PNG_WIDTH - 145 - 26
+AUTO_HEIGHT = 170
+LINE_STEP = 19
+
+
+def label_positions(labels, first, last, *, dense):
+    """Place every value. In dense rows, pack the highest labels in x order."""
+    width = PLOT_WIDTH if dense else 780
     span = max(1, last-first)
     boxes = []
-    for center, y, text in sorted(labels, key=lambda point: (-point[1], point[0])):
+    # Align high labels above the tallest peak so adjacent labels can share a line.
+    def order(point):
+        x, y, _ = point
+        return (-PEAK if dense and y > PEAK-LINE_STEP else -y, x)
+
+    for center, y, text in sorted(labels, key=order):
         x = (center-first) * width / span
         half = 6 + len(text)*3.6
-        # Prefer moving up one row over sending a leader across adjacent peaks.
-        lifts = 0
+        bottom = (PEAK if dense and y > PEAK-LINE_STEP else y) + 5
         while True:
-            bottom = y + 5 + 19*lifts
             neighbors = [(bx,bw) for bx,by,bw in boxes if abs(by-bottom) < 18]
             choices = [x, half, width-half]
             for bx,bw in neighbors:
@@ -33,42 +43,114 @@ def label_positions(labels, first, last):
                          and all(abs(pos-bx) >= half+bw-.01 for bx,bw in neighbors)]
             if available:
                 break
-            lifts += 1
+            bottom += LINE_STEP
         pos = min(available, key=lambda p: abs(p-x))
         boxes.append((pos, bottom, half))
         yield center, y, text, first+pos*span/width, bottom
 
 
-def layout_junctions(junctions, axis, first, last, maximum, labels):
+def dimensions(positions):
+    top, below = BASE_HEIGHT, 9
+    for values in positions.values():
+        for *_, offset in values:
+            if offset > 0:
+                top = max(top, math.ceil(offset)+29)
+            else:
+                below = max(below, 19-offset)
+    return top+below-9, below
+
+
+def full_positions(groups, first, last, *, dense=False):
+    positions = {"REF": [], "ALT": []}
+    for allele, values in positions.items():
+        labels = [pair[allele] for _, pair in groups if allele in pair]
+        for above in (True, False):
+            subset = [p for p in labels if bool(p[1]) == above]
+            for x,y,text,tx,offset in label_positions(subset, first, last, dense=dense):
+                values.append((x,y,text,tx,offset if above else -offset))
+                # Stop the trial layout as soon as it would exceed the height budget.
+                if not dense and (offset+29 if above else BASE_HEIGHT+offset+10) > AUTO_HEIGHT:
+                    return None
+    return positions
+
+
+def compact_position(label, boxes, first, last):
+    """Try a short leader and at most one extra line above an arc."""
+    center, peak, text = label
+    span = max(1, last-first)
+    x = (center-first)*PLOT_WIDTH/span
+    half = 5 + len(text)*3.6
+    step, limit = (6, 18) if peak else (15, 75)
+    options = []
+    for lift in ([0, LINE_STEP] if peak else [0]):
+        ty = peak+5+lift if peak else -5
+        for dx in range(-limit, limit+1, step):
+            tx = min(PLOT_WIDTH-half, max(half, x+dx))
+            if any(abs(ty-by)<18 and abs(tx-bx)<bw+half for bx,by,bw in boxes):
+                continue
+            options.append((abs(tx-x)+lift*.65, tx, ty))
+    if options:
+        _, tx, ty = min(options)
+        return (*label, first+tx*span/PLOT_WIDTH, ty), (tx,ty,half)
+    return None
+
+
+def compact_positions(groups, first, last, focus):
+    def priority(group):
+        j, _ = group
+        paired = j["REF"] is not None and j["ALT"] is not None
+        # A missing allele has no delta. Rank those by the available signal.
+        score = abs(j["REF"]-j["ALT"]) if paired else max(v for v in (j["REF"],j["ALT"]) if v is not None)
+        return (j["donor"], j["acceptor"]) != focus, not paired, -score
+
+    positions = {"REF": [], "ALT": []}
+    boxes = {"REF": [], "ALT": []}
+    count = 0
+    for _, pair in sorted(groups, key=priority):
+        pending = {a: compact_position(label, boxes[a], first, last) for a,label in pair.items()}
+        # Reserve both sides together. A failed pair must not block later labels.
+        if None in pending.values():
+            continue
+        for allele, (point, box) in pending.items():
+            positions[allele].append(point)
+            boxes[allele].append(box)
+        count += 1
+    return positions, count
+
+
+def layout_junctions(junctions, axis, first, last, maximum, label_mode, focus=None):
+    """Build all eligible arcs independently of which values will be printed."""
     scale = PEAK / math.log1p(max(maximum, MIN_SIGNAL))
-    rows = {}
-    height = BASE_HEIGHT
-    below = 9
-    for allele in ("REF", "ALT"):
-        arcs, captions = [], []
-        for junction in junctions:
+    arcs = {"REF": [], "ALT": []}
+    groups = []
+    for junction in junctions:
+        start, end = sorted((axis.x(junction["donor"]), axis.x(junction["acceptor"])))
+        center = (start+end)/2
+        pair = {}
+        for allele in arcs:
             value = junction[allele]
             if value is None:
                 continue
-            start, end = sorted((axis.x(junction["donor"]), axis.x(junction["acceptor"])))
-            center = (start+end)/2
             peak = 0
             if value >= MIN_SIGNAL:
                 peak = math.log1p(value)*scale
-                arcs.append((start, end, peak, junction))
-            if labels and first <= center <= last:
+                arcs[allele].append((start, end, peak, junction))
+            if label_mode != "none" and first <= center <= last:
                 text = f"{value:.2f}" if peak else f"{value:.6f}"
-                captions.append((center, peak, text))
-        # Subthreshold partner values have no arc. Keep them below the baseline
-        # so they cannot sit on another junction and look like its signal.
-        positions = list(label_positions([p for p in captions if p[1]], first, last))
-        for *_, bottom in positions:
-            height = max(height, math.ceil(bottom)+29)
-        for x, y, text, tx, offset in label_positions([p for p in captions if not p[1]], first, last):
-            below = max(below, offset+19)
-            positions.append((x, y, text, tx, -offset))
-        rows[allele] = arcs, positions
-    return rows, height+below-9, below
+                pair[allele] = (center, peak, text)
+        if pair:
+            groups.append((junction,pair))
+
+    count = len(groups)
+    positions = full_positions(groups, first, last)
+    if positions is None or dimensions(positions)[0] > AUTO_HEIGHT:
+        if label_mode == "auto":
+            positions, count = compact_positions(groups, first, last, focus)
+        else:
+            positions = full_positions(groups, first, last, dense=True)
+    rows = {a: (arcs[a], positions[a]) for a in arcs}
+    height, below = dimensions(positions)
+    return rows, height, below, count, len(groups)
 
 
 def draw_junctions(fig, rows, axis, row_height, below, row_title):
