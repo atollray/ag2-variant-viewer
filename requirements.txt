@@ -3,3 +3,7 @@ numpy>=2,<3
 pandas>=2.2,<4
 plotly>=6,<8
 streamlit>=1.68,<2
+alphagenome==2.0.0
+filelock>=4.2.1,<5
+pyarrow>=20
+pyfaidx>=0.9,<1

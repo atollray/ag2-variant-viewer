@@ -1,7 +1,8 @@
 # ag2-variant-viewer
 
-保存済みの AlphaGenome 2 予測を閲覧するローカル用 Streamlit アプリです。GRCh38 の欠失・タンデム重複について、同じ変異を2つの画面で確認できます。
+[ag2-variant-scorer](https://github.com/atollray/ag2-variant-scorer) のヒト GRCh38 run から候補を選び、AlphaGenome 2 の詳細予測を取得・閲覧するローカル用 Streamlit アプリです。
 
+- **Get prediction** — run の変異・採点条件・予測窓を引き継ぎ、未取得の予測を API から取得します。
 - **RNA_SEQ gene** — 遺伝子別スコア順位表、閾値を超えた遺伝子と変異の位置図、選択した遺伝子の RNA-seq 被覆とエクソン別集計。順位表のセルをクリックすると位置図が切り替わります。
 - **Splicing** — 転写産物、REF・ALT の接合、donor・acceptor 確率、部位使用率、RNA-seq 被覆を共通の参照座標で表示します。全体・注目部位・変異周辺を切り替え、図や表を保存できます。
 
@@ -14,7 +15,25 @@ python -m pip install -r requirements.txt
 python -m streamlit run app.py --server.address 127.0.0.1
 ```
 
-表示データは各自の端末で管理します。環境変数 `AG2_VIEWER_CATALOG` にローカルのカタログ JSON のパスを設定してから起動してください。未設定の状態でも起動し、設定方法を表示します。閲覧に API キーは不要です。
+## run から詳細予測を取得する
+
+1. API キーを環境変数 `ALPHA_GENOME_API_KEY` またはホームディレクトリの `.config/alphagenome/api_key.txt` に設定します。保存済み予測の閲覧にはキーは不要です。
+2. **Get prediction** に scorer の run を指定します。必要なファイルは `request.json`、`variants.tsv`、`requests.tsv`、存在する場合は `rejected.tsv` です。同じ run から生成した `summarize --gene-conditions` または `--review-policy` の summary を追加すると、遺伝子別順位やレビュー候補を表示できます。閾値のない集計では「run の全変異・条件」を選びます。
+3. 遺伝子の位置・転写産物・統合図には [GRCh38 GENCODE v46 注釈（Feather）](https://storage.googleapis.com/alphagenome/reference/gencode/hg38/gencode.v46.annotation.gtf.gz.feather) をローカルに保存し、注釈欄で指定します。run、summary、注釈の初期値をそれぞれ `AG2_VIEWER_RUN`、`AG2_VIEWER_SUMMARY`、`AG2_VIEWER_ANNOTATION` で指定できます。
+4. 一覧は変異・条件・予測窓ごとに1行です。「レビュー対象」は件数制限内の候補遺伝子、「閾値を超えた全候補」は制限外を含む候補遺伝子、「run の全変異・条件」は採点が完了した全組を表示します。最後の範囲には該当スコアが0件の組も含みます。保存済みの列は4出力のうち保存できた数です。
+5. summary がある場合、選択範囲内の遺伝子数、絶対値が最大の符号付き RNA LFC と最大の統合スプライシングスコア、それぞれの遺伝子を表示します。表の左端で複数行を選択し、「該当遺伝子の詳細」を開くと、選択した各組の遺伝子別スコアやレビュー理由を確認できます。行を選択していない場合は表の下のセレクターで1件を指定します。
+6. 取得ボタンを押すと選択した対象を順に処理します。既定は RNA_SEQ とスプライシング3出力です。未取得分について変異の位置と配列、モデル、条件、窓を AlphaGenome API に送信します。途中で失敗しても次の対象に進み、再実行時は保存済みの出力を再利用します。
+7. 「取得状況・詳細を確認する対象」で1件を選び、**RNA_SEQ gene で開く** または **Splicing で開く** を押します。登録済みの候補は再起動後も共通セレクターに残ります。予測だけを先に取得した場合は後から同じ要求に summary と注釈を指定して再登録できます。
+
+順位・閾値・スプライシング成分は scorer 集計から読みます。統合図では、観測条件に対応する鎖別の donor / acceptor、observed ENCODE total RNA-seq の使用率・接合、paired-end の RNA 被覆を使います。条件・鎖で対応するトラックがない場合は欠測です。個別トラックでは、保存した全トラックをアレルの配列座標で確認できます。
+
+取得した挿入は挿入点を表示します。`AG2_VIEWER_FASTA` に索引付き GRCh38 FASTA を指定すると、挿入配列が直前の参照配列と一致する場合はタンデム重複として重複元を表示します。参照座標での比較は第1コピーを保持し、欠失区間と予測窓を外れた ALT 値は欠測とします。
+
+## ローカルデータ
+
+取得結果・アレル配列・トラック情報・登録済み候補のスコアはユーザー別の SQLite に保存します。モデル、SDK 版、条件、窓、変異が同一なら別の候補名からも出力単位で再利用します。保存先は Windows では `%LOCALAPPDATA%/ag2-variant-viewer`、それ以外では `$XDG_CACHE_HOME/ag2-variant-viewer` または `~/.cache/ag2-variant-viewer` です。`AG2_VIEWER_CACHE_DIR` で変更できます。注釈ファイルは登録時の場所に保管してください。キー、run、カタログ、キャッシュはリポジトリ外で管理します。
+
+従来の準備済みデータを併用する場合は、`AG2_VIEWER_CATALOG` に次の形式の JSON を指定します。
 
 ## 保存済みデータの形式
 

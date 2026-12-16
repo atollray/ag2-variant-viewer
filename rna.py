@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 from rna_threshold_figure import threshold_png
-from viewer_style import REF, ALT, INK, MUTED, GAIN, LOSS, GRID, BAND, variant_label
+from viewer_style import KINDS, REF, ALT, INK, MUTED, GAIN, LOSS, GRID, BAND, variant_label
 
 
 def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand):
@@ -61,7 +61,9 @@ def show_gene_position(gene, locus, deletion, variant_type="欠失"):
     start, end = int(locus.start1), int(locus.end1)
     left, right = deletion
     overlap = min(right, end) - max(left, start) + 1
-    if overlap > 0:
+    if variant_type == "挿入点":
+        relation = "挿入点は遺伝子内" if start <= left < end else "挿入点は遺伝子端または範囲外"
+    elif overlap > 0:
         relation = f"遺伝子範囲と {overlap:,} bp 重複"
     else:
         gap = max(start - right, left - end)
@@ -99,29 +101,32 @@ def show_rna(item):
     st.html('<div class="mast">AlphaGenome 2　/　変異詳細</div>'
             '<div class="hero"><span class="symbol">RNA_SEQ</span><span class="variant">遺伝子別スコア</span></div>')
     case = item["case"]
-    example_dir = item["directory"]
-    summary = pd.read_csv(item["scores_file"], sep="\t", dtype={"input_id": str})
-    region = summary.loc[(summary.input_id == case) & (summary.requested_condition == item["condition_id"])]
+    pred = item.get("prediction")
+    if pred:
+        region = pred.genes
+    else:
+        summary = pd.read_csv(item["scores_file"], sep="\t", dtype={"input_id": str})
+        region = summary.loc[(summary.input_id == case) & (summary.requested_condition == item["condition_id"])]
     region = region.dropna(subset=["rna_lfc"]).sort_values("rna_rank")
     if region.empty:
-        st.info("この変異・条件の RNA_SEQ スコアは保存されていません。")
+        st.info("この変異・条件の RNA_SEQ スコアはありません。順位表には scorer の遺伝子別 summary が必要です。")
         return
     window, = region.scored_interval.unique()
     deletion = (item["start"],item["end"])
     chromosome = item["chromosome"]
-    variant_type = "タンデム重複" if item["kind"]=="SV_DUP" else "欠失"
-    loci_file = example_dir/"gene-loci.tsv"
+    variant_type = KINDS[item["kind"]]
     st.caption(f"{chromosome}:{deletion[0]:,}–{deletion[1]:,}　·　{variant_type}　·　GRCh38　／　{item['condition_label']}")
     threshold = item["min_rna_abs_lfc"]
-    loci = pd.read_csv(loci_file,sep="\t").set_index("gene_id")
-    passing = region.loc[region.rna_lfc.abs() >= threshold]
+    loci = pred.loci if pred else pd.read_csv(item["directory"]/"gene-loci.tsv",sep="\t").set_index("gene_id")
+    ui_key = item.get("widget_id",case)
+    passing = region.loc[region.rna_lfc.abs() >= threshold] if threshold is not None else region.iloc[:0]
     cutoff_label = f"閾値通過（{len(passing)}件）"
-    mode = st.radio("順位表の表示対象",[cutoff_label, f"全遺伝子（{len(region)}件）"],
+    mode = None if threshold is None else st.radio("順位表の表示対象",[cutoff_label, f"全遺伝子（{len(region)}件）"],
                     index=int(passing.empty),
-                    horizontal=True,key=f"rna_rank_mode_{case}")
+                    horizontal=True,key=f"rna_rank_mode_{ui_key}")
     filtered = mode==cutoff_label
     shown = passing if filtered else region
-    if filtered:
+    if filtered and passing.gene_id.isin(loci.index).all():
         if passing.empty:
             st.info(f"{item['condition_label']} の {len(region)} 遺伝子のうち、|RNA_SEQ LFC| ≥ {threshold:g} の遺伝子は0件です。")
             return
@@ -130,11 +135,13 @@ def show_rna(item):
         st.image(image_data,width="stretch")
         st.download_button("一覧と位置図をPNGで保存",image_data,
                            file_name=f"{case}_RNA_SEQ_absLFC_ge_{threshold:g}.png",mime="image/png")
+    elif filtered:
+        st.caption("位置図には閾値通過遺伝子すべての GENCODE v46 注釈が必要です。")
     ranked = shown[["rna_rank", "gene_name", "gene_id", "rna_lfc"]]
     st.caption(f"{len(ranked)} 遺伝子　·　同じ変異・予測窓・{item['condition_label']} の observed トラック　·　符号付き LFC の絶対値順")
     st.caption(f"行をクリックすると、その遺伝子と{variant_type}の位置を下に表示します。")
     selected_default = 0
-    event = st.dataframe(ranked, hide_index=True, height=min(375,38+35*len(ranked)), key=f"rna_gene_ranking_{case}_{filtered}",
+    event = st.dataframe(ranked, hide_index=True, height=min(375,38+35*len(ranked)), key=f"rna_gene_ranking_{ui_key}_{filtered}",
                          on_select="rerun", selection_mode="single-cell",
                          selection_default={"selection":{"cells":[[selected_default,"gene_name"]]}}, column_config={
         "rna_rank": st.column_config.NumberColumn("順位", format="%d"),
@@ -145,31 +152,43 @@ def show_rna(item):
     if event.selection.cells:
         row, _ = event.selection.cells[0]
         gene = shown.iloc[row]
+    if gene.gene_id in loci.index:
         show_gene_position(gene,loci.loc[gene.gene_id],deletion,variant_type)
+    else:
+        st.caption("選択遺伝子の位置を表示するには対応する GENCODE v46 注釈が必要です。")
     st.download_button("遺伝子別スコアをTSVで保存", ranked.to_csv(index=False, sep="\t"),
                        file_name=f"{case}_RNA_SEQ_{'threshold' if filtered else 'all'}_scores.tsv", mime="text/tab-separated-values")
-    panel = st.expander(f"{gene.gene_name} の詳細 · RNA-seq 予測被覆",key=f"coverage_{case}_{gene.gene_id}",on_change="rerun")
+    panel = st.expander(f"{gene.gene_name} の詳細 · RNA-seq 予測被覆",key=f"coverage_{ui_key}_{gene.gene_id}",on_change="rerun")
     if panel.open:
         with panel:
-            show_region_coverage(example_dir, gene, loci.loc[gene.gene_id], deletion, window, case, variant_type, len(region), item["condition_label"])
+            if pred and (gene.gene_id not in pred.transcripts or gene.gene_id not in loci.index):
+                st.info("エクソン別の被覆には転写産物の注釈が必要です。")
+            elif pred and not pred.status.get("RNA_SEQ",(False,))[0]:
+                st.info("Get prediction で RNA_SEQ を追加取得してください。")
+            else:
+                show_region_coverage(item, gene, loci.loc[gene.gene_id], deletion, window, case, variant_type, len(region), item["condition_label"])
     with st.expander(f"スコアの計算方法・{gene.gene_name} の元レコード"):
         st.markdown("RNA_SEQ は、遺伝子のエクソンを対象にした符号付きスコアです。"
                     "公式の定義は $\\ln(\\mathrm{mean}(ALT)+0.001)-\\ln(\\mathrm{mean}(REF)+0.001)$ です。"
                     "被覆図は predict_variant の予測を参照座標上に表示します。"
                     "[公式のスコア定義](https://www.alphagenomedocs.com/variant_scoring.html)")
-        st.code(f"{gene.gene_id}  /  {gene.rna_track}\n{window}  /  {item['model']}  /  scores.tsv データ行 {int(gene.rna_record)}")
+        if pd.notna(gene.rna_record) and "rna_track" in gene:
+            st.code(f"{gene.gene_id}  /  {gene.rna_track}\n{window}  /  {item['model']}  /  scores.tsv データ行 {int(gene.rna_record)}")
 
 
 
-def show_region_coverage(directory, gene, locus, deletion, window, case, variant_type, gene_count, condition_label):
-    transcripts = json.loads((directory/"transcripts.json").read_text(encoding="utf-8-sig"))[gene.gene_id]
+def show_region_coverage(item, gene, locus, deletion, window, case, variant_type, gene_count, condition_label):
+    pred = item.get("prediction")
+    ui_key = item.get("widget_id",case)
+    transcripts = (pred.transcripts if pred else json.loads(
+        (item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig")))[gene.gene_id]
     c1,c2,c3=st.columns(3)
     c1.metric("符号付き RNA_SEQ LFC",f"{gene.rna_lfc:+.5f}")
     c2.metric("補正後の ALT/REF 比",f"{math.exp(gene.rna_lfc):.4f}")
     c3.metric("同じ窓の順位",f"{int(gene.rna_rank)} / {gene_count}")
     a,b=st.columns([1.3,1])
-    scope=b.radio("被覆の表示範囲",["遺伝子全体","変異周辺"],horizontal=True,key=f"coverage_scope_{case}_{gene.gene_id}")
-    tx = a.selectbox("表示する転写産物",sorted(transcripts),key=f"tx_{case}_{gene.gene_id}")
+    scope=b.radio("被覆の表示範囲",["遺伝子全体","変異周辺"],horizontal=True,key=f"coverage_scope_{ui_key}_{gene.gene_id}")
+    tx = a.selectbox("表示する転写産物",sorted(transcripts),key=f"tx_{ui_key}_{gene.gene_id}")
     exons = transcripts[tx]
     window_start, window_end = map(int, window.split(":")[1].split("-"))
     lo = max(window_start+1, int(locus.start1)-90)
@@ -185,22 +204,31 @@ def show_region_coverage(directory, gene, locus, deletion, window, case, variant
     pos = np.arange(lo,hi+1)
     # Both allele arrays start at the same reference base. After the SV, ALT
     # offsets advance by the inserted length or retreat by the deleted length.
-    ref_index = pos-1-window_start
     is_dup = variant_type=="タンデム重複"
-    changed = (left<=pos)&(pos<=right)
-    size = right-left+1
-    alt_index = ref_index+(pos>right)*(size if is_dup else -size)
-    with np.load(directory/"observed-rna.npz") as saved:
-        ref = saved["REF"+locus.strand][ref_index]
-        native = saved["ALT"+locus.strand]
-        valid = (alt_index>=0)&(alt_index<len(native))
-        if not is_dup:
-            valid &= ~changed
-        alt = np.full(len(pos),np.nan)
-        alt[valid] = native[alt_index[valid]]
-    bases = pd.DataFrame({"rna_seq_REF":ref,"rna_seq_ALT":alt},index=pos)
+    if pred:
+        bases = pd.DataFrame(pred.coverage(pos,locus.strand),index=pos)
+        if bases.isna().all().all():
+            st.info("この条件・鎖に対応する observed ENCODE total RNA-seq paired-end トラックはありません。個別トラックで保存済みデータを確認できます。")
+            return
+    else:
+        ref_index = pos-1-window_start
+        changed = (left<=pos)&(pos<=right)
+        size = right-left+1
+        alt_index = ref_index+(pos>right)*(size if is_dup else -size)
+        with np.load(item["directory"]/"observed-rna.npz") as saved:
+            ref = saved["REF"+locus.strand][ref_index]
+            native = saved["ALT"+locus.strand]
+            valid = (alt_index>=0)&(alt_index<len(native))
+            if not is_dup:
+                valid &= ~changed
+            alt = np.full(len(pos),np.nan)
+            alt[valid] = native[alt_index[valid]]
+        bases = pd.DataFrame({"rna_seq_REF":ref,"rna_seq_ALT":alt},index=pos)
     # Bin only the figure, preserving deletion boundaries and full-resolution table values.
     view=bases.loc[plot_lo:plot_hi]
+    if view.empty:
+        st.info("この範囲は予測窓外です。")
+        return
     width = math.ceil(len(view)/2400)
     x=view.index.to_numpy()
     segment = (x>=left).astype(int)+(x>right).astype(int)
@@ -211,6 +239,8 @@ def show_region_coverage(directory, gene, locus, deletion, window, case, variant
                         "filename":f"{case}_{gene.gene_id}_{tx}","scale":2}})
     alignment = ("帯は重複元区間。ALTは第1コピーを参照座標に対応させ、挿入された第2コピーを除いて表示。"
                  "予測窓外は欠測。" if is_dup else "薄青は欠失区間で、ALT は欠測。")
+    if variant_type not in ("タンデム重複","欠失"):
+        alignment = "参照座標に対応する塩基の値を表示。挿入塩基と対応が不明な置換区間は比較対象外です。"
     st.caption(f"{condition_label} · ENCODE total RNA-seq paired-end · observed · {locus.strand} 鎖。"
                f"図は表示区間を最大 {width} bp ごとに平均。{alignment}")
     rows = []
