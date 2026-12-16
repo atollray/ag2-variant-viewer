@@ -1,4 +1,5 @@
 """Browse prepared allele-specific RNA and splicing predictions."""
+from html import escape
 import json
 import os
 from pathlib import Path
@@ -12,19 +13,20 @@ import streamlit as st
 from ag2viewer.axis import TrackAxis, variant_bounds
 from ag2viewer.junctions import MIN_SIGNAL, PNG_WIDTH, draw_junctions, layout_junctions
 from ag2viewer.cache import Cache, cache_directory
+from ag2viewer.splice_sites import change_card, mark_changes, signed_lines, signed_stems, site_changes
 from ag2viewer.detail import Prediction, display_bounds, extend_tracks
 from ag2viewer.acquire import acquire, raw_panel
 from ag2viewer.run import OUTPUTS
 from viewer_style import KINDS, variant_label
 from rna import show_rna
-from viewer_style import ALLELE_LINES, REF, ALT, INK, MUTED, LOSS, GRID
+from viewer_style import ALLELE_LINES, REF, ALT, INK, MUTED, GAIN, LOSS, GRID
 
 
 TRACKS = {"donor": "Donor probability", "acceptor": "Acceptor probability",
           "splice_site_usage": "Splice site usage", "rna_seq": "RNA-seq coverage"}
 
 
-def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, axis, maximum):
+def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, axis, maximum, changes):
     first, last = int(bases.index.min()), int(bases.index.max())
     chrom, gene, strand = item["chromosome"], item["splice_gene"], item["strand"]
     start1, end1 = item["start"], item["end"]
@@ -32,7 +34,8 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
     band = variant_label(KINDS[item["kind"]])
     rows, row_height, below, labeled, total = layout_junctions(
         annotation["junctions"], axis, first, last, maximum, label_mode, focus=(donor, acceptor))
-    heights = [54, row_height, row_height, 60, 60, 60, 85]
+    site_height = 86 if delta else 60
+    heights = [54, row_height, row_height, site_height, site_height, 70, 85]
     plot_height = sum(heights) + 6*14
     fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=14/plot_height,
                         row_heights=heights)
@@ -63,18 +66,32 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
     locations = [axis.label(x) for x in bases.index] if axis.size else None
     coordinate = "%{customdata}" if axis.size else "%{x:,.0f}"
     for row,(key,title) in enumerate(TRACKS.items(),4):
+        is_site = key in ("donor","acceptor")
+        if delta and is_site:
+            title = f"{key.title()} gain / loss"
         row_title(row, title)
         ref, alt = bases[key+"_REF"], bases[key+"_ALT"]
+        points = {"splice_site_usage":[donor,acceptor]}
         if delta:
-            series = [("ALT − REF", alt-ref, dict(color=LOSS, width=2, dash="solid"))]
-        else:
-            series = [(name, bases[f"{key}_{name}"], line) for name, line in ALLELE_LINES.items()]
-        for name, values, line in series:
-            fig.add_trace(go.Scatter(x=bases.index, y=values, mode="lines", name=name,
-                          line=line, connectgaps=False, customdata=locations,
-                          hovertemplate=f"{title} · {name}<br>{chrom}:{coordinate}<br>%{{y:.6f}}<extra></extra>"),
+            diff = alt - ref
+            segments = signed_lines if key == 'rna_seq' else signed_stems
+            for x, y, color in segments(bases.index, diff):
+                fig.add_trace(go.Scatter(x=x, y=y, mode="lines", line=dict(color=color,width=2),
+                                         connectgaps=False, hoverinfo="skip"), row=row, col=1)
+            # Hover only at real bases, never on interpolated zero crossings or stem bases.
+            fig.add_trace(go.Scatter(x=bases.index, y=diff, mode="markers", marker=dict(opacity=0),
+                          customdata=locations, name="ALT − REF",
+                          hovertemplate=f"{title} · ALT − REF<br>{chrom}:{coordinate}<br>%{{y:+.6f}}<extra></extra>"),
                           row=row,col=1)
-        points = {"donor":[donor], "acceptor":[acceptor], "splice_site_usage":[donor,acceptor]}
+            if is_site and label_mode != "none":
+                mark_changes(fig, row, changes, key, axis, bases.index)
+        else:
+            points.update(donor=[donor], acceptor=[acceptor])
+            for name, line in ALLELE_LINES.items():
+                fig.add_trace(go.Scatter(x=bases.index, y=bases[f"{key}_{name}"], mode="lines", name=name,
+                              line=line, connectgaps=False, customdata=locations,
+                              hovertemplate=f"{title} · {name}<br>{chrom}:{coordinate}<br>%{{y:.6f}}<extra></extra>"),
+                              row=row,col=1)
         for pos in points.get(key,[]) if label_mode != "none" else []:
             if pos is None:
                 continue
@@ -83,14 +100,15 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
                 continue
             y = alt[pos]-ref[pos] if delta else ref[pos]
             s = f"{y:+.3f}" if delta else f"{ref[pos]:.3f} → {alt[pos]:.3f}"
+            color = (GAIN if y > 0 else LOSS if y < 0 else MUTED) if delta else REF
             fig.add_trace(go.Scatter(x=[pos], y=[y], mode="markers", marker=dict(
-                          color=LOSS if delta else REF,size=6), hoverinfo="skip"),row=row,col=1)
+                          color=color,size=6), hoverinfo="skip"),row=row,col=1)
             is_donor = donor is not None and pos == axis.x(donor)
             mark(row,pos,y,s,xanchor="right" if is_donor else "left",
                  xshift=-6 if is_donor else 6, yanchor="bottom",
-                 font=dict(color=INK,size=11), bgcolor="rgba(255,255,255,.85)")
+                 font=dict(color=color if delta else INK,size=11), bgcolor="rgba(255,255,255,.85)")
         if key!="rna_seq":
-            fig.update_yaxes(range=[-1.05,1.1] if delta else [-.05,1.28],
+            fig.update_yaxes(range=[-1.22,1.22] if delta else [-.05,1.28],
                              tickvals=[-1,0,1] if delta else [0,1],row=row,col=1)
     fig.update_yaxes(showgrid=True,gridcolor=GRID,zerolinecolor="#CFD3DB",
                      tickfont=dict(size=10,color=MUTED),fixedrange=True)
@@ -106,7 +124,8 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
               f'<span style="color:{ALT}"><b>━ ALT</b></span>   '
               f'■ {band} {start1:,}–{end1:,} · {condition_label} ({strand})')
     if delta:
-        legend += f'   <span style="color:{LOSS}"><b>━ ALT − REF</b></span>'
+        legend += (f'   ALT − REF   <span style="color:{GAIN}"><b>▲ Gain</b></span>'
+                   f'   <span style="color:{LOSS}"><b>▼ Loss</b></span>')
     if axis.size:
         note = "○ ALT anchor · internal junction position unresolved"
         if not item.get("prediction"):
@@ -133,6 +152,15 @@ header[data-testid="stHeader"]{background:white}
 .summaries{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:4px 0 8px}
 .summary{background:#f7f8fb;border:1px solid #e6e8ef;border-radius:8px;padding:12px 16px;color:#31333f;font-size:14px}
 .summary strong{font:600 23px/1.5 Arial,sans-serif;font-variant-numeric:tabular-nums}
+.splice-head,.site-values,.site-title{display:flex;align-items:baseline;justify-content:space-between;gap:4px 12px;flex-wrap:wrap}
+.splice-head strong{font-size:19px}.splice-score,.site-title small{font-size:13px;color:#656a76}
+.site-title{margin:12px 0 6px;font-size:14px}
+.site-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.site-card{padding:10px 13px}.site-card b{font:600 15px Arial,sans-serif}
+.site-values{gap:0 6px;font:14px Arial,sans-serif;font-variant-numeric:tabular-nums}
+.site-values strong{font-size:clamp(19px,2vw,24px)}.site-values span{white-space:nowrap}
+@media(max-width:1030px){.site-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:500px){.site-card{padding:8px}.site-card b{font-size:13px}.site-values span{font-size:12px}}
 .ref{color:#0068c9}.alt{color:#c22929}.arrow{color:#858994;font-size:16px;margin:0 7px}
 .stMain h3{font-size:1.1rem;font-weight:600}.stMain [data-testid="stCaptionContainer"] p{color:#656a76;font-size:.78rem;line-height:1.45}
 @media(max-width:750px){.stMainBlockContainer{padding:4rem .9rem 1.5rem}.summaries{grid-template-columns:1fr;gap:6px}.summary{padding:8px 12px}}
@@ -239,13 +267,19 @@ def show_joint_tracks(item):
         st.caption("対応する observed トラックが未取得または欠測です（"+", ".join(missing)+"）。")
     chrom,strand=item["chromosome"],item["strand"]
     gene=item["splice_gene"]
-    st.subheader(f"{gene} のスプライシング予測")
-    st.caption(f"{chrom}:{item['start']:,}–{item['end']:,}　·　GRCh38　·　{item['condition_label']}　·　{strand} 鎖")
     sites, usage, junc = item["components"]
-    score, components = st.columns([1, 2], vertical_alignment="center")
-    score.metric("遺伝子別の統合スプライシング最大値", f"{item['splice']:.3f}")
-    components.caption(f"{gene} の成分　部位 {sites:.3f}　／　使用率 {usage:.3f}　／　接合 {junc:.3f}。"
-                       "統合値 = 部位 + 使用率 + 接合 / 5。")
+    changes = site_changes(frame, int(locus.start1), int(locus.end1))
+    partial = frame.index[0] > locus.start1 or frame.index[-1] < locus.end1
+    extent = "遺伝子内の保存範囲のみ" if partial else "遺伝子内"
+    st.html(
+        f'<div class="splice-head"><strong>{escape(gene)}　スプライシング予測</strong>'
+        f'<span class="splice-score">統合スコア <b>{item["splice"]:.3f}</b>　｜　'
+        f'部位 {sites:.3f}　 使用率 {usage:.3f}　 接合 {junc:.3f}</span></div>'
+        f'<div class="meta">{escape(chrom)}:{item["start"]:,}–{item["end"]:,}　·　GRCh38　·　'
+        f'{escape(item["condition_label"])}　·　{escape(strand)} 鎖</div>'
+        f'<div class="site-title"><b>部位確率の最大変化（{extent}）</b>'
+        '<small>ALT − REF　·　両アレルを比較できる塩基のみ</small></div>'
+        '<div class="site-cards">'+''.join(change_card(c, chrom) for c in changes)+'</div>')
     # Keep the focus anchored to the original gene neighborhood as the display expands.
     focus_lo, focus_hi = int(locus.start1) - 90, int(locus.end1) + 90
     paired = junctions.loc[(junctions.left >= focus_lo) & (junctions.right <= focus_hi)].dropna(subset=["ALT − REF"])
@@ -253,14 +287,17 @@ def show_joint_tracks(item):
     focus=paired.loc[paired["ALT − REF"].abs().idxmax()] if len(paired) else None
     donor=int(focus.donor) if focus is not None else None
     acceptor=int(focus.acceptor) if focus is not None else None
-    if focus is not None:
-        cards=[junction_card("注目接合のシグナル",focus.REF,focus.ALT,"REF → ALT")]
-        for label,pos in [("Donor 使用率",donor),("Acceptor 使用率",acceptor)]:
-            cards.append(junction_card(label,frame.at[pos,"splice_site_usage_REF"],
-                                       frame.at[pos,"splice_site_usage_ALT"],f"{chrom}:{pos:,}",usage=True))
-        st.html('<div class="summaries">'+"".join(cards)+'</div>')
-    else:
-        st.caption("両アレルで比較できる接合がありません。")
+    with st.expander("注目接合のシグナル・使用率"):
+        if focus is not None:
+            cards=[junction_card("注目接合のシグナル",focus.REF,focus.ALT,"REF → ALT")]
+            for label,pos in [("Donor 使用率",donor),("Acceptor 使用率",acceptor)]:
+                cards.append(junction_card(label,frame.at[pos,"splice_site_usage_REF"],
+                                           frame.at[pos,"splice_site_usage_ALT"],f"{chrom}:{pos:,}",usage=True))
+            st.html('<div class="summaries">'+"".join(cards)+'</div>')
+        else:
+            st.caption("両アレルで比較できる接合がありません。")
+        st.caption("注目接合は接合シグナルの絶対差で選ぶため、部位確率の最大変化点と一致しない場合があります。"
+                   "統合スコア = 部位 + 使用率 + 接合 / 5。")
     a,b=st.columns([1.3,1])
     options=sorted(tx)
     transcripts=a.multiselect("転写産物（GENCODE v46）",options,default=options[:2],
@@ -268,7 +305,7 @@ def show_joint_tracks(item):
     scope=b.radio("表示範囲",["遺伝子全体","注目部位周辺","変異周辺"],horizontal=True,key=f"splice_scope_{case}")
     with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
         mode = st.segmented_control("塩基別トラック", ["REF / ALT", "ALT − REF"],
-                                    default="REF / ALT", key="splice_joint_mode")
+                                    default="ALT − REF", required=True, key="splice_joint_mode")
         label_modes = {"自動": "auto", "すべて": "all", "なし": "none"}
         label_choice = st.segmented_control("数値表示", list(label_modes), default="自動", required=True,
                                             key="splice_joint_label_mode",
@@ -313,14 +350,18 @@ def show_joint_tracks(item):
     axis = TrackAxis.for_view(item, view)
     expanded = axis.expand(view, item, strand)
     anchors = [axis.x(p) for p in [donor,acceptor,start-1,start,end,end+1] if p is not None]
+    anchors.extend(axis.x(c.position) for c in changes if c.position is not None)
     if axis.size:
         anchors.extend([axis.anchor, axis.anchor+1, axis.anchor+axis.size, axis.x(axis.anchor+1)])
     draw = display_points(expanded, anchors, axis)
     fig, labeled, total = tracks_figure(draw, annot, mode=="ALT − REF", label_modes[label_choice],
-                                        item, donor, acceptor, axis, maximum)
+                                        item, donor, acceptor, axis, maximum, changes)
     st.plotly_chart(fig,theme=None,width="stretch",config={"displaylogo":False,
                     "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing",
                                             "width":PNG_WIDTH,"height":fig.layout.height,"scale":2}})
+    if mode == "ALT − REF":
+        st.caption("青緑は増加、紫は低下。Donor・Acceptorの▲▼は、表示範囲内にある上部の最大変化点です。"
+                   "Gain は部位確率の上昇を示し、新しい接合の成立を意味しません。")
     if labeled < total:
         st.caption(f"接合の数値は {total} 組中 {labeled} 組を表示。注目接合と、REF・ALTの差が大きい接合を優先しています。")
     st.caption("弧の高さは log(1 + シグナル)。REF・ALTと3つの表示範囲で尺度を共通にし、数値は元の値を表示。"

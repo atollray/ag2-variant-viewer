@@ -11,9 +11,61 @@ import pandas as pd
 from ag2viewer.axis import TrackAxis, variant_bounds
 from ag2viewer.junctions import AUTO_HEIGHT, PEAK, layout_junctions
 from ag2viewer.cache import Cache
+from ag2viewer.splice_sites import change_card, mark_changes, signed_lines, signed_stems, site_changes
+from viewer_style import GAIN, LOSS
 from ag2viewer.detail import Prediction, changed_alleles, display_bounds, extend_tracks, track_column, variant_span
 from ag2viewer.predict import archive
 from ag2viewer.run import EYE, Request
+
+
+class SpliceSiteTests(unittest.TestCase):
+    def setUp(self):
+        self.frame = pd.DataFrame({
+            "donor_REF": [0., .5, .9, .2, .9, .8],
+            "donor_ALT": [1., .6, np.nan, .7, .1, .8],
+            "acceptor_REF": [1., .3, .2, .1, .1, .1],
+            "acceptor_ALT": [0., .1, np.nan, .9, .9, .5],
+        }, index=range(11,17))
+
+    def test_gene_only_ignores_padding_and_unpaired_bases(self):
+        changes = site_changes(self.frame, 12, 16)
+        self.assertEqual([c.position for c in changes], [14,15,14,12])
+        self.assertEqual([c.signed for c in changes], ["+0.5000","−0.8000","+0.8000","−0.2000"])
+        self.assertEqual([c.color for c in changes], [GAIN, LOSS, GAIN, LOSS])
+        self.assertIn("chr1:15", change_card(changes[1],"chr1"))
+
+    def test_absent_direction_is_distinct_from_missing_data(self):
+        self.frame["acceptor_ALT"] = np.nan
+        gain, loss, a_gain, a_loss = site_changes(self.frame, 12, 14)
+        self.assertEqual(gain.position, 14)
+        self.assertIsNone(loss.delta)
+        self.assertIn("低下なし", change_card(loss, "chr1"))
+        for event in (a_gain, a_loss):
+            self.assertTrue(event.missing)
+            self.assertIn("比較可能な塩基なし", change_card(event, "chr1"))
+        self.assertTrue(all(c.missing for c in site_changes(self.frame, 13, 13)))
+        self.assertTrue(all(c.position is None for c in site_changes(self.frame, 16, 16)))
+
+    def test_marker_uses_expanded_position_but_keeps_reference_label(self):
+        from plotly.subplots import make_subplots
+        changes = site_changes(self.frame, 12, 16)
+        fig = make_subplots()
+        mark_changes(fig,1,changes,"donor",TrackAxis(13,4),pd.Index([17,18]))
+        self.assertEqual(len(fig.data), 1)
+        self.assertEqual(fig.data[0].x[0], 18)
+        self.assertEqual(fig.data[0].marker.symbol, "triangle-up")
+        self.assertIn(">14<", fig.layout.annotations[0].text)
+
+    def test_signed_tracks_preserve_gaps_and_split_at_zero(self):
+        x, y = [1,2,3,4,5,6], np.array([1.,-3.,np.nan,0.,2.,0.])
+        gain, loss = signed_lines(x,y)
+        np.testing.assert_equal(gain[0], [1,1.25,2,3,4,5,6])
+        np.testing.assert_equal(gain[1], [1,0,np.nan,np.nan,0,2,0])
+        np.testing.assert_equal(loss[1], [np.nan,0,-3,np.nan,np.nan,np.nan,np.nan])
+        up, down = signed_stems(x,y)
+        np.testing.assert_equal(up[0], [1,1,np.nan,5,5,np.nan])
+        np.testing.assert_equal(down[1], [0,-3,np.nan])
+        self.assertEqual((up[2],down[2]),(GAIN,LOSS))
 
 
 class DetailTests(unittest.TestCase):
