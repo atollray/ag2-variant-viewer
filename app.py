@@ -9,32 +9,33 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from ag2viewer.axis import TrackAxis, variant_bounds
+from ag2viewer.junctions import MIN_SIGNAL, draw_junctions, layout_junctions
 from ag2viewer.cache import Cache, cache_directory
 from ag2viewer.detail import Prediction, display_bounds, extend_tracks
 from ag2viewer.acquire import acquire, raw_panel
 from ag2viewer.run import OUTPUTS
 from viewer_style import KINDS, variant_label
 from rna import show_rna
-from viewer_style import ALLELE_LINES, REF, ALT, INK, MUTED, LOSS, GRID, BAND
+from viewer_style import ALLELE_LINES, REF, ALT, INK, MUTED, LOSS, GRID
 
 
 TRACKS = {"donor": "Donor probability", "acceptor": "Acceptor probability",
           "splice_site_usage": "Splice site usage", "rna_seq": "RNA-seq coverage"}
 
 
-def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
-    # All tracks, exons and flanking junction coordinates use GRCh38 1-based positions.
+def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor, axis, maximum):
     first, last = int(bases.index.min()), int(bases.index.max())
     chrom, gene, strand = item["chromosome"], item["splice_gene"], item["strand"]
     start1, end1 = item["start"], item["end"]
     condition_label = item["condition_label"]
     band = variant_label(KINDS[item["kind"]])
-    fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=.035,
-                        row_heights=[.13, .14, .14, .13, .13, .13, .20])
-    for row in range(1, 8):
-        fig.add_vrect(x0=start1-.5, x1=end1+.5, line_width=0,
-                      fillcolor=BAND, opacity=.85, layer="below",
-                      row=row, col=1, exclude_empty_subplots=False)
+    rows, row_height, below = layout_junctions(annotation["junctions"], axis, first, last, maximum, labels)
+    heights = [54, row_height, row_height, 60, 60, 60, 85]
+    plot_height = sum(heights) + 6*14
+    fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=14/plot_height,
+                        row_heights=heights)
+
     def mark(row, x, y, message, **style):
         fig.add_annotation(row=row, col=1, x=x, y=y, text=message, showarrow=False, **style)
 
@@ -47,33 +48,19 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
     row_title(1, "Transcripts<br>GENCODE v46")
     for i, (name, exons) in enumerate(annotation["transcripts"].items()):
         y = 1-i
-        fig.add_trace(go.Scatter(x=[exons[0][0], exons[-1][1]], y=[y,y], mode="lines",
-                                 line=dict(color=MUTED, width=1), hoverinfo="skip"), row=1, col=1)
+        for a,b in axis.parts(exons[0][0], exons[-1][1]):
+            fig.add_trace(go.Scatter(x=[a,b], y=[y,y], mode="lines",
+                                     line=dict(color=MUTED, width=1), hoverinfo="skip"), row=1, col=1)
         for start, end in exons:
-            fig.add_trace(go.Scatter(x=[start,end], y=[y,y], mode="lines",
-                                     line=dict(color=INK, width=8), name=name,
-                                     hovertemplate=f"{name}<br>exon {start:,}–{end:,}<extra></extra>"),
-                          row=1, col=1)
+            for a,b in axis.parts(start,end):
+                fig.add_trace(go.Scatter(x=[a-.5,b+.5], y=[y,y], mode="lines",
+                                         line=dict(color=INK, width=8), name=name,
+                                         hovertemplate=f"{name}<br>exon {start:,}–{end:,}<extra></extra>"),
+                              row=1, col=1)
     fig.update_yaxes(range=[1.4-max(1,len(annotation["transcripts"])),1.6], visible=False, row=1, col=1)
-    for row, allele, color in [(2,"REF",REF), (3,"ALT",ALT)]:
-        row_title(row, f"{allele} junctions")
-        for junction in annotation["junctions"]:
-            start, end = sorted((junction["donor"],junction["acceptor"]))
-            value = junction[allele]
-            if value is None or end < first or start > last:
-                continue
-            center = (start+end)/2
-            if value >= .5:
-                t = np.linspace(0,1,101)
-                fig.add_trace(go.Scatter(x=start+t*(end-start), y=4*t*(1-t),
-                              mode="lines", line=dict(color=color,width=min(10,1.5+.16*value)),
-                              hovertemplate=f"{allele} · {value:.6f}<br>{junction['donor']:,} → {junction['acceptor']:,}<extra></extra>"),
-                              row=row,col=1)
-            if labels and first<=center<=last:
-                mark(row, center, 1.04 if value>=.5 else .16,
-                     f"<b>{value:.2f}</b>" if value>=.5 else f"{value:.6f}",
-                     yanchor="bottom", font=dict(color=color,size=12))
-        fig.update_yaxes(range=[-.12,1.7], visible=False, row=row,col=1)
+    draw_junctions(fig, rows, axis, row_height, below, row_title)
+    locations = [axis.label(x) for x in bases.index] if axis.size else None
+    coordinate = "%{customdata}" if axis.size else "%{x:,.0f}"
     for row,(key,title) in enumerate(TRACKS.items(),4):
         row_title(row, title)
         ref, alt = bases[key+"_REF"], bases[key+"_ALT"]
@@ -83,29 +70,31 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
             series = [(name, bases[f"{key}_{name}"], line) for name, line in ALLELE_LINES.items()]
         for name, values, line in series:
             fig.add_trace(go.Scatter(x=bases.index, y=values, mode="lines", name=name,
-                          line=line, connectgaps=False,
-                          hovertemplate=f"{title} · {name}<br>{chrom}:%{{x:,.0f}}<br>%{{y:.6f}}<extra></extra>"),
+                          line=line, connectgaps=False, customdata=locations,
+                          hovertemplate=f"{title} · {name}<br>{chrom}:{coordinate}<br>%{{y:.6f}}<extra></extra>"),
                           row=row,col=1)
         points = {"donor":[donor], "acceptor":[acceptor], "splice_site_usage":[donor,acceptor]}
         for pos in points.get(key,[]) if labels else []:
-            if pos not in bases.index or not np.isfinite(alt[pos]):
+            if pos is None:
+                continue
+            pos = axis.x(pos)
+            if pos not in bases.index or not np.isfinite(alt[pos]) or not np.isfinite(ref[pos]):
                 continue
             y = alt[pos]-ref[pos] if delta else ref[pos]
             s = f"{y:+.3f}" if delta else f"{ref[pos]:.3f} → {alt[pos]:.3f}"
             fig.add_trace(go.Scatter(x=[pos], y=[y], mode="markers", marker=dict(
                           color=LOSS if delta else REF,size=6), hoverinfo="skip"),row=row,col=1)
-            mark(row,pos,y,s,xanchor="right" if pos==donor else "left",
-                 xshift=-6 if pos==donor else 6, yanchor="bottom",
+            is_donor = donor is not None and pos == axis.x(donor)
+            mark(row,pos,y,s,xanchor="right" if is_donor else "left",
+                 xshift=-6 if is_donor else 6, yanchor="bottom",
                  font=dict(color=INK,size=11), bgcolor="rgba(255,255,255,.85)")
         if key!="rna_seq":
             fig.update_yaxes(range=[-1.05,1.1] if delta else [-.05,1.28],
                              tickvals=[-1,0,1] if delta else [0,1],row=row,col=1)
     fig.update_yaxes(showgrid=True,gridcolor=GRID,zerolinecolor="#CFD3DB",
                      tickfont=dict(size=10,color=MUTED),fixedrange=True)
-    fig.update_xaxes(range=[first,last],showgrid=False, tickformat=",.0f",
-                     showexponent="none", tickfont=dict(size=11,color=MUTED))
-    fig.update_xaxes(title_text=f"{chrom}  ·  GRCh38  ·  1-based (bp)", row=7,col=1)
-    fig.update_layout(height=640,margin=dict(l=145,r=26,t=60,b=55),showlegend=False,
+    axis.decorate(fig, item, first, last, 7)
+    fig.update_layout(height=plot_height+115,margin=dict(l=145,r=26,t=60,b=55),showlegend=False,
                       title=dict(text=f"{gene} · Allele-specific tracks",x=.012,xanchor="left",y=.99,
                                  font=dict(size=14,color=MUTED)),
                       font=dict(family="Arial, sans-serif",color=INK),
@@ -117,6 +106,12 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
               f'■ {band} {start1:,}–{end1:,} · {condition_label} ({strand})')
     if delta:
         legend += f'   <span style="color:{LOSS}"><b>━ ALT − REF</b></span>'
+    if axis.size:
+        note = "○ ALT anchor · internal junction position unresolved"
+        if not item.get("prediction"):
+            note += "   |   Inserted copy: RNA-seq only"
+        fig.add_annotation(xref="paper",yref="paper",x=1,y=1,xanchor="right",yanchor="bottom",
+                           yshift=30,text=note,showarrow=False,font=dict(size=11,color=MUTED))
     fig.add_annotation(xref="paper",yref="paper",x=0,y=1,xanchor="left",yanchor="bottom",
                        yshift=9,text=legend,showarrow=False,font=dict(size=12,color=MUTED))
     return fig
@@ -170,7 +165,7 @@ def read_joint(src):
     return frame,junctions
 
 
-def display_points(frame, anchors):
+def display_points(frame, anchors, axis):
     # Keep actual genomic positions, including extrema of each basewise track
     # and of its signed change. The full-resolution table is used for export.
     if len(frame)<=8000:
@@ -179,6 +174,8 @@ def display_points(frame, anchors):
     for key in TRACKS:
         values[key+"_delta"]=values[key+"_ALT"]-values[key+"_REF"]
     bins=np.arange(len(frame))//int(np.ceil(len(frame)/400))
+    if axis.size:
+        bins = bins*3 + np.searchsorted([axis.anchor, axis.anchor+axis.size], frame.index)
     # An all-missing bin keeps a missing point from the original frame.
     minima=values.fillna(np.inf).groupby(bins).idxmin()
     maxima=values.fillna(-np.inf).groupby(bins).idxmax()
@@ -220,9 +217,15 @@ def show_joint_tracks(item):
         tx=json.loads((item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig"))[item["splice_id"]]
     gene_bounds = display_bounds(locus.start1, locus.end1, "gene")
     if pred:
-        frame, junctions = pred.splice_frame(item, gene_bounds)
+        frame = pred.splice_frame(item, gene_bounds)
+        junctions = pred.junctions(item["strand"], pred.req.start+1, pred.req.end)
     else:
         frame, junctions = read_joint(item["tracks_directory"])
+        local = item["tracks_directory"]/"sv-region"
+        variant_frame = None
+        if (local/"tracks.npz").is_file():
+            variant_frame, regional = read_joint(local)
+            junctions = pd.concat([junctions, regional], ignore_index=True).drop_duplicates(subset=["left","right"])
     if frame.empty:
         st.info("この遺伝子は予測窓の範囲外です。")
         return
@@ -262,64 +265,78 @@ def show_joint_tracks(item):
         mode = st.segmented_control("塩基別トラック", ["REF / ALT", "ALT − REF"],
                                     default="REF / ALT", key="splice_joint_mode")
         labels = st.toggle("数値を図中に表示", value=True, key="splice_joint_labels")
-    lo, hi = gene_bounds
-    if scope == "変異周辺":
-        lo, hi = display_bounds(item["start"], item["end"], "variant")
-    elif scope == "注目部位周辺":
-        if focus is not None:
-            left, right = int(focus.left), int(focus.right)
-        else:
-            core = frame.loc[focus_lo:focus_hi]
-            if core.empty:
-                core = frame
-            diff = (core.splice_site_usage_ALT - core.splice_site_usage_REF).abs().dropna()
-            left = right = int(diff.idxmax()) if len(diff) else int(core.index[len(core)//2])
-        lo, hi = display_bounds(left, right, "junction")
-
+    if focus is not None:
+        left, right = int(focus.left), int(focus.right)
+    else:
+        core = frame.loc[focus_lo:focus_hi]
+        if core.empty:
+            core = frame
+        diff = (core.splice_site_usage_ALT - core.splice_site_usage_REF).abs().dropna()
+        left = right = int(diff.idxmax()) if len(diff) else int(core.index[len(core)//2])
+    scopes = {"遺伝子全体": gene_bounds, "変異周辺": variant_bounds(item),
+              "注目部位周辺": display_bounds(left, right, "junction")}
+    # Fix one scale across the union of all selectable regions and both alleles.
+    eligible = np.logical_or.reduce([(junctions.right >= a) & (junctions.left <= b)
+                                     for a,b in scopes.values()])
+    maximum = junctions.loc[eligible, ["REF","ALT"]].fillna(0).to_numpy().max(initial=0)
+    lo, hi = scopes[scope]
     if pred:
         lo, hi = max(lo, pred.req.start + 1), min(hi, pred.req.end)
     if lo < frame.index[0] or hi > frame.index[-1]:
         if pred:
-            frame, regional = pred.splice_frame(item, (lo, hi))
-            junctions = pd.concat([junctions, regional]).drop_duplicates(subset=["left", "right"])
-        else:
-            local = item["tracks_directory"]/"sv-region"
-            if (local/"tracks.npz").is_file():
-                variant_frame, regional = read_joint(local)
-                if scope == "変異周辺":
-                    frame = extend_tracks(variant_frame, frame)
-                else:
-                    frame = extend_tracks(frame, variant_frame)
-                junctions = pd.concat([junctions, regional]).drop_duplicates(subset=["left", "right"])
+            frame = pred.splice_frame(item, (lo, hi))
+        elif variant_frame is not None:
+            if scope == "変異周辺":
+                frame = extend_tracks(variant_frame, frame)
+            else:
+                frame = extend_tracks(frame, variant_frame)
     view = frame.loc[lo:hi]
     if view.empty:
         st.info("この範囲の塩基別予測は保存されていません。")
         return
     jview=junctions[(junctions.right>=view.index.min())&(junctions.left<=view.index.max())]
-    shown=jview.loc[jview[["REF","ALT"]].ge(.5).any(axis=1)]
+    shown=jview.loc[jview[["REF","ALT"]].ge(MIN_SIGNAL).any(axis=1)]
     if focus is not None:
         matching=jview[(jview.donor==donor)&(jview.acceptor==acceptor)]
         shown=pd.concat([shown,matching]).drop_duplicates(subset=["left","right"])
     annot={"transcripts":{t:tx[t] for t in transcripts},
            "junctions":shown.astype(object).where(shown.notna(),None).to_dict("records")}
     start,end=item["start"],item["end"]
-    draw=display_points(view,[donor,acceptor,start-1,start,end,end+1])
-    fig=tracks_figure(draw,annot,mode=="ALT − REF",labels,item,donor,acceptor)
+    axis = TrackAxis.for_view(item, view)
+    expanded = axis.expand(view, item, strand)
+    anchors = [axis.x(p) for p in [donor,acceptor,start-1,start,end,end+1] if p is not None]
+    if axis.size:
+        anchors.extend([axis.anchor, axis.anchor+1, axis.anchor+axis.size, axis.x(axis.anchor+1)])
+    draw = display_points(expanded, anchors, axis)
+    fig = tracks_figure(draw, annot, mode=="ALT − REF", labels, item, donor, acceptor, axis, maximum)
     st.plotly_chart(fig,theme=None,width="stretch",config={"displaylogo":False,
-                    "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing","scale":2}})
-    st.caption("表示範囲に重なる接合のうち、各アレルのシグナルが0.5以上の弧をすべて表示。"
-               "注目接合は、遺伝子範囲±90 bp内に両端があり、両アレルに値がある接合のうち絶対差最大の1組。"
+                    "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing",
+                                            "width":1200,"height":fig.layout.height,"scale":2}})
+    st.caption("弧の高さは log(1 + シグナル)。REF・ALTと3つの表示範囲で尺度を共通にし、数値は元の値を表示。"
+               "表示範囲に重なる接合のうち、各アレルのシグナルが0.5以上の弧をすべて表示。"
+               "弧の下の数値は0.5未満の値。注目接合は、遺伝子範囲±90 bp内に両端があり、両アレルに値がある接合のうち絶対差最大の1組。"
                "表示は保存範囲内。広域描画では区画ごとに極値を保持。")
-    if item["kind"] in ("SV_DUP", "SV_DEL"):
-        st.caption("重複区間の塩基別ALTは第1コピーを参照座標に表示。" if item["kind"]=="SV_DUP"
-               else "欠失区間に対応するALTの塩基別値は欠測。")
+    if axis.size:
+        source = "水色は重複元。" if item["kind"]=="SV_DUP" else ""
+        st.caption(f"{source}オレンジは挿入された {axis.size:,} bp。REFと差分は欠測。"
+                   "挿入内の接合端は参照座標に集約されるため、ALT弧の白丸は挿入点を示し、内部の位置は特定できません。")
+        if not pred:
+            st.caption("旧形式の保存データでは、追加コピー内はRNA-seq被覆のみ保存されています。")
+    elif item["kind"]=="SV_DEL":
+        st.caption("欠失区間に対応するALTの塩基別値は欠測。")
     panel=st.expander("接合の数値・塩基別予測の保存",key=f"splice_values_{case}",on_change="rerun")
     if panel.open:
         with panel:
-            pos=st.number_input(f"参照座標（{chrom}、1-based）",min_value=int(view.index.min()),
-                                max_value=int(view.index.max()),value=donor if donor in view.index else int(view.index.min()),
-                                step=1,key=f"splice_position_{case}_{scope}")
-            values=pd.DataFrame({a:[view.at[pos,k+"_"+a] for k in TRACKS] for a in ["REF","ALT"]},
+            key = f"splice_position_{case}_{scope}"
+            if axis.size and st.toggle("挿入配列内の位置を指定", key=key+"_inside"):
+                pos = axis.anchor + st.number_input("挿入配列内（INS+、1-based）", min_value=1,
+                                                    max_value=axis.size, step=1, key=key+"_offset")
+            else:
+                ref_pos = st.number_input(f"参照座標（{chrom}、1-based）",min_value=int(view.index.min()),
+                                          max_value=int(view.index.max()),value=donor if donor in view.index else int(view.index.min()),
+                                          step=1,key=key)
+                pos = axis.x(ref_pos)
+            values=pd.DataFrame({a:[expanded.at[pos,k+"_"+a] for k in TRACKS] for a in ["REF","ALT"]},
                                 index=list(TRACKS.values()))
             values["ALT − REF"]=values.ALT-values.REF
             st.dataframe(values.style.format("{:.6f}",na_rep="欠測"))
@@ -327,7 +344,7 @@ def show_joint_tracks(item):
             st.dataframe(jview.sort_values("ALT − REF",key=lambda s:s.abs(),ascending=False),hide_index=True)
             st.download_button("表示範囲の接合表を保存",jview.to_csv(sep="\t",index=False,na_rep="NA"),
                                file_name=f"{item['case']}_{gene}_junctions.tsv")
-            st.download_button("表示範囲の1 bpデータを保存",view.to_csv(sep="\t",na_rep="NA"),
+            st.download_button("表示範囲の1 bpデータを保存",axis.export(expanded).to_csv(sep="\t",na_rep="NA",index=not axis.size),
                                file_name=f"{item['case']}_{gene}_tracks.tsv")
 
 

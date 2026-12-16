@@ -8,27 +8,33 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 from ag2viewer.detail import display_bounds
+from ag2viewer.axis import TrackAxis, variant_bounds
 from rna_threshold_figure import threshold_png
-from viewer_style import ALLELE_LINES, KINDS, REF, ALT, INK, MUTED, GAIN, LOSS, GRID, BAND, variant_label
+from viewer_style import ALLELE_LINES, KINDS, REF, ALT, INK, MUTED, GAIN, LOSS, GRID, variant_label
 
 
-def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand, bounds):
+def coverage_chart(view, exons, transcript, item, symbol, strand, bounds, axis):
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=.065,
                         row_heights=[.11,.55,.34])
     lo, hi = bounds
-    fig.add_trace(go.Scatter(x=[exons[0][0], exons[-1][1]], y=[0,0], mode="lines",
-                             line=dict(color=INK,width=1), hoverinfo="skip",showlegend=False),row=1,col=1)
+    for a,b in axis.parts(exons[0][0], exons[-1][1]):
+        fig.add_trace(go.Scatter(x=[a,b], y=[0,0], mode="lines",
+                                 line=dict(color=INK,width=1), hoverinfo="skip",showlegend=False),row=1,col=1)
     for number,(start,end) in enumerate(exons,1):
-        fig.add_trace(go.Scatter(x=[start,end],y=[0,0],mode="lines",line=dict(color=INK,width=12),
-                                 hovertemplate=f"E{number if strand=='+' else len(exons)+1-number}　{start:,}–{end:,}<extra></extra>",
-                                 showlegend=False),row=1,col=1)
-        if min(end,hi)-max(start,lo) > (hi-lo)*.035:
-            fig.add_annotation(x=(max(start,lo)+min(end,hi))/2,y=0,text=f"E{number if strand=='+' else len(exons)+1-number}",
-                               showarrow=False,font=dict(color="white",size=10),row=1,col=1)
+        label = f"E{number if strand=='+' else len(exons)+1-number}"
+        for a,b in axis.parts(start,end):
+            fig.add_trace(go.Scatter(x=[a-.5,b+.5],y=[0,0],mode="lines",line=dict(color=INK,width=12),
+                                     hovertemplate=f"{label}　{start:,}–{end:,}<extra></extra>",
+                                     showlegend=False),row=1,col=1)
+            if min(b,hi)-max(a,lo) > (hi-lo)*.035:
+                fig.add_annotation(x=(max(a,lo)+min(b,hi))/2,y=0,text=label,
+                                   showarrow=False,font=dict(color="white",size=10),row=1,col=1)
+    locations = [axis.label(x) for x in view.index] if axis.size else None
+    location = "%{customdata} · " if axis.size else ""
     for name, line in ALLELE_LINES.items():
         fig.add_trace(go.Scatter(x=view.index,y=view["rna_seq_"+name],name=name,mode="lines",
                                  line=line, legendrank=0 if name=="REF" else 1, connectgaps=False,
-                                 hovertemplate=f"{name}　%{{y:.5f}}<extra></extra>"),row=2,col=1)
+                                 customdata=locations, hovertemplate=f"{location}{name}　%{{y:.5f}}<extra></extra>"),row=2,col=1)
     delta = view.rna_seq_ALT-view.rna_seq_REF
     # Plotly closes filled polygons across gaps. Draw each retained span separately.
     for _, span in delta.dropna().groupby(delta.isna().cumsum()):
@@ -37,23 +43,20 @@ def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand
                                      fill="tozeroy",showlegend=False,hoverinfo="skip"),row=3,col=1)
     fig.add_trace(go.Scatter(x=view.index,y=delta,mode="lines",line=dict(width=1,color=INK),
                              name="ALT − REF",showlegend=False,connectgaps=False,
-                             hovertemplate="ALT − REF　%{y:+.5f}<extra></extra>"),row=3,col=1)
-    for row in (1,2,3):
-        fig.add_vrect(x0=deletion[0]-.5,x1=deletion[1]+.5,line_width=0,fillcolor=BAND,
-                      opacity=.65,layer="below",row=row,col=1)
-    fig.update_xaxes(range=[lo,hi],tickformat=",.0f",ticks="outside",showgrid=False)
-    fig.update_xaxes(title_text=f"{chromosome}　·　GRCh38　·　1-based (bp)",row=3,col=1)
+                             customdata=locations, hovertemplate=location+"ALT − REF　%{y:+.5f}<extra></extra>"),row=3,col=1)
+    axis.decorate(fig, item, lo, hi, 3)
+    fig.update_xaxes(ticks="outside")
     fig.update_yaxes(fixedrange=True,gridcolor=GRID,zerolinecolor="#CFD3DB")
     fig.update_yaxes(visible=False,range=[-1,1],row=1,col=1)
     fig.update_yaxes(title_text="Coverage",rangemode="tozero",row=2,col=1)
     fig.update_yaxes(title_text="ALT − REF",row=3,col=1)
     if delta.isna().all():
-        fig.add_annotation(x=(lo+hi)/2,y=0,text="ALT and difference unavailable in this interval",
+        fig.add_annotation(x=(lo+hi)/2,y=0,text="No paired bases in this interval",
                            showarrow=False,row=3,col=1)
     fig.update_layout(title=dict(text=f"{symbol} · RNA-seq coverage · {transcript} ({strand})",
                                  x=.012,font=dict(size=13,color=MUTED)),height=390,margin=dict(l=78,r=25,t=54,b=50),
-                      legend=dict(orientation="h",y=1.02,x=1,xanchor="right"),
-                      hovermode="x unified",paper_bgcolor="white",plot_bgcolor="white",
+                      legend=dict(orientation="h",y=1.02,yanchor="bottom",x=1,xanchor="right"),
+                      hovermode="closest" if axis.size else "x unified",paper_bgcolor="white",plot_bgcolor="white",
                       font=dict(family="Arial, sans-serif",color=INK))
     return fig
 
@@ -171,7 +174,7 @@ def show_rna(item):
     with st.expander(f"スコアの計算方法・{gene.gene_name} の元レコード"):
         st.markdown("RNA_SEQ は、遺伝子のエクソンを対象にした符号付きスコアです。"
                     "公式の定義は $\\ln(\\mathrm{mean}(ALT)+0.001)-\\ln(\\mathrm{mean}(REF)+0.001)$ です。"
-                    "被覆図は predict_variant の予測を参照座標上に表示します。"
+                    "被覆図は predict_variant の予測を表示し、挿入部分には挿入配列内の座標を使います。"
                     "[公式のスコア定義](https://www.alphagenomedocs.com/variant_scoring.html)")
         if pd.notna(gene.rna_record) and "rna_track" in gene:
             st.code(f"{gene.gene_id}  /  {gene.rna_track}\n{window}  /  {item['model']}  /  scores.tsv データ行 {int(gene.rna_record)}")
@@ -197,7 +200,7 @@ def show_region_coverage(item, gene, locus, deletion, window, case, variant_type
     left,right = deletion
     gene_lo,gene_hi=lo,hi
     if scope=="変異周辺":
-        plot_lo, plot_hi = display_bounds(left, right, "variant")
+        plot_lo, plot_hi = variant_bounds(item)
         plot_lo, plot_hi = max(window_start+1, plot_lo), min(window_end, plot_hi)
         lo,hi=min(lo,plot_lo),max(hi,plot_hi)
     else:
@@ -230,19 +233,29 @@ def show_region_coverage(item, gene, locus, deletion, window, case, variant_type
     if view.empty:
         st.info("この範囲は予測窓外です。")
         return
+    axis = TrackAxis.for_view(item, view)
+    view = axis.expand(view, item, locus.strand, window_start=window_start)
+    plot_lo, plot_hi = int(view.index[0]), int(view.index[-1])
     width = math.ceil(len(view)/2400)
-    x=view.index.to_numpy()
-    segment = (x>=left).astype(int)+(x>right).astype(int)
+    x = view.index.to_numpy()
+    # Never average an inserted base with a reference base, even in a wide view.
+    cuts = [left, right+1]
+    if axis.size:
+        cuts += [axis.anchor+1, axis.anchor+axis.size+1]
+    segment = np.searchsorted(sorted(cuts), x, side="right")
     chart = view.assign(position=x).groupby([segment,(x-plot_lo)//width]).mean().set_index("position")
     bases=bases.loc[gene_lo:gene_hi]
-    st.plotly_chart(coverage_chart(chart,exons,tx,deletion,gene.gene_name,locus.chromosome,locus.strand,
-                                  (plot_lo, plot_hi)),
+    st.plotly_chart(coverage_chart(chart,exons,tx,item,gene.gene_name,locus.strand,
+                                  (plot_lo, plot_hi),axis),
                     theme=None,width="stretch",config={"displaylogo":False,"toImageButtonOptions":{
                         "filename":f"{case}_{gene.gene_id}_{tx}","scale":2}})
-    alignment = ("帯は重複元区間。ALTは第1コピーを参照座標に対応させ、挿入された第2コピーを除いて表示。"
-                 "予測窓外は欠測。" if is_dup else "薄青は欠失区間で、ALT は欠測。")
-    if variant_type not in ("タンデム重複","欠失"):
-        alignment = "参照座標に対応する塩基の値を表示。挿入塩基と対応が不明な置換区間は比較対象外です。"
+    if axis.size:
+        source = "水色は重複元。" if is_dup else ""
+        alignment = f"{source}オレンジは挿入された {axis.size:,} bp。挿入内はALTのみで、差分・エクソン集計の対象外です。"
+    elif variant_type=="欠失":
+        alignment = "薄青は欠失区間で、ALT は欠測。"
+    else:
+        alignment = "参照座標に対応する塩基の値を表示。対応が不明な置換区間は比較対象外です。"
     st.caption(f"{condition_label} · ENCODE total RNA-seq paired-end · observed · {locus.strand} 鎖。"
                f"図は表示区間を最大 {width} bp ごとに平均。{alignment}")
     rows = []

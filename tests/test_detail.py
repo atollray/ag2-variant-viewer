@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
+from ag2viewer.axis import TrackAxis, variant_bounds
+from ag2viewer.junctions import PEAK, layout_junctions
 from ag2viewer.cache import Cache
 from ag2viewer.detail import Prediction, changed_alleles, display_bounds, extend_tracks, track_column, variant_span
 from ag2viewer.predict import archive
@@ -51,6 +53,72 @@ class DetailTests(unittest.TestCase):
         _,alt,valid=edit.indices(np.array([2,3,4,8,9]),0,10)
         np.testing.assert_equal(alt[valid],[1,2,5,9])
         self.assertFalse(valid[-1])
+
+    def test_expanded_insertion_and_dup_use_native_alt_only(self):
+        req = replace(self.req, ref="A", alt="ACA")
+        interval = SimpleNamespace(chromosome="chr1", start=0, end=10)
+        observed = {"imputation_mode":"observed", "strand":"-"}
+        def track(**fields):
+            return SimpleNamespace(interval=interval, resolution=1, values=np.arange(10).reshape(-1,1),
+                                   metadata=pd.DataFrame([{**observed, **fields}]))
+        rna = track(data_source="encode", endedness="paired", **{"Assay title":"total RNA-seq"})
+        site = track(splice_site_type="donor")
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Cache(Path(tmp))
+            data = {name: archive(req,name,t,t) for name,t in [("RNA_SEQ",rna),("SPLICE_SITES",site)]}
+            cache.ensure(req,data,lambda *_:data)
+            pred = Prediction(cache,cache.register(req,"fixture",None,None,None))
+            for kind, start in [("INSERTION",3), ("SV_DUP",2)]:
+                item = dict(kind=kind, start=start, end=3, prediction=pred, strand="-")
+                frame = pred.splice_frame(item,(2,10))
+                axis = TrackAxis.for_view(item,frame)
+                result = axis.expand(frame,item,"-")
+                self.assertEqual(result.index.tolist(), list(range(2,13)))
+                for key in ["donor","rna_seq"]:
+                    np.testing.assert_equal(result[key+"_ALT"].to_numpy(), [*range(1,10),np.nan,np.nan])
+                    np.testing.assert_equal(result[key+"_REF"].to_numpy(), [1,2,np.nan,np.nan,*range(3,10)])
+                self.assertTrue(result.acceptor_ALT.isna().all())
+                self.assertEqual(axis.parts(2,5),[(2,3),(6,7)])
+                self.assertEqual([axis.label(x) for x in (3,4,5,6)],["3","INS+1","INS+2","4"])
+                raw = axis.export(result)
+                self.assertEqual(raw.position_1based.dropna().tolist(),list(range(2,11)))
+                self.assertEqual(raw.insertion_offset_1based.dropna().tolist(),[1,2])
+                self.assertFalse((raw.position_1based.notna() == raw.insertion_offset_1based.notna()).any())
+                self.assertEqual(TrackAxis.for_view(item,frame.loc[4:]).size,0)
+                cov = axis.expand(frame[["rna_seq_REF","rna_seq_ALT"]],item,"-",window_start=0)
+                pd.testing.assert_series_equal(cov.rna_seq_ALT,result.rna_seq_ALT)
+
+    def test_legacy_dup_keeps_absent_splice_values_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            np.savez(path/"observed-rna.npz", **{"ALT+":np.arange(8)})
+            item = dict(kind="SV_DUP", start=3, end=4, directory=path)
+            frame = pd.DataFrame({"donor_ALT":[2.,3.,6.],"rna_seq_ALT":[2.,3.,6.]},index=[3,4,5])
+            axis = TrackAxis.for_view(item,frame)
+            expanded = axis.expand(frame,item,"+",window_start=0)
+            self.assertEqual(expanded.rna_seq_ALT.tolist(),[2,3,4,5,6])
+            self.assertTrue(expanded.loc[5:6,"donor_ALT"].isna().all())
+
+    def test_insertion_uses_inserted_length_for_flanks(self):
+        item = dict(kind="INSERTION", start=9000, end=9000,
+                    prediction=SimpleNamespace(edit=SimpleNamespace(alt_size=1001)))
+        self.assertEqual(variant_bounds(item), (8799,9201))
+
+    def test_shared_upward_log_scale_and_independent_captions(self):
+        axis = TrackAxis(100,20)
+        junctions = [dict(donor=100-i,acceptor=200+i,REF=0.5+i,ALT=12.5-i) for i in range(13)]
+        rows, height, _ = layout_junctions(junctions,axis,1,300,12.5,True)
+        arcs, captions = rows["REF"]
+        self.assertEqual(len(arcs),13)
+        self.assertEqual(len(captions),13)
+        self.assertEqual(arcs[0][:2],(100,220))
+        self.assertAlmostEqual(arcs[-1][2],PEAK)
+        self.assertAlmostEqual(arcs[0][2],PEAK*np.log1p(.5)/np.log1p(12.5))
+        self.assertEqual([a[2] for a in arcs], [a[2] for a in reversed(rows["ALT"][0])])
+        self.assertEqual(len(set((x,y) for *_,x,y in captions)),13)
+        self.assertGreater(height,max(c[-1] for c in captions)+16)
+        zoom,_,_ = layout_junctions(junctions,axis,80,240,12.5,False)
+        self.assertEqual(zoom["REF"],(arcs,[]))
 
     def test_tandem_source_requires_matching_reference(self):
         from pyfaidx import Fasta
