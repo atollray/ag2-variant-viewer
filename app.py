@@ -15,7 +15,7 @@ from ag2viewer.acquire import acquire, raw_panel
 from ag2viewer.run import OUTPUTS
 from viewer_style import KINDS, variant_label
 from rna import show_rna
-from viewer_style import REF, ALT, INK, MUTED, LOSS, GRID, BAND
+from viewer_style import ALLELE_LINES, REF, ALT, INK, MUTED, LOSS, GRID, BAND
 
 
 TRACKS = {"donor": "Donor probability", "acceptor": "Acceptor probability",
@@ -77,12 +77,13 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
     for row,(key,title) in enumerate(TRACKS.items(),4):
         row_title(row, title)
         ref, alt = bases[key+"_REF"], bases[key+"_ALT"]
-        series = [("ALT − REF",alt-ref,LOSS,"solid")] if delta else [
-                  ("REF",ref,REF,"solid"),("ALT",alt,ALT,"dot")]
-        for name,values,color,dash in series:
+        if delta:
+            series = [("ALT − REF", alt-ref, dict(color=LOSS, width=2, dash="solid"))]
+        else:
+            series = [(name, bases[f"{key}_{name}"], line) for name, line in ALLELE_LINES.items()]
+        for name, values, line in series:
             fig.add_trace(go.Scatter(x=bases.index, y=values, mode="lines", name=name,
-                          line=dict(color=color,width=2 if name!="ALT" else 2.2,dash=dash),
-                          connectgaps=False,
+                          line=line, connectgaps=False,
                           hovertemplate=f"{title} · {name}<br>{chrom}:%{{x:,.0f}}<br>%{{y:.6f}}<extra></extra>"),
                           row=row,col=1)
         points = {"donor":[donor], "acceptor":[acceptor], "splice_site_usage":[donor,acceptor]}
@@ -110,8 +111,9 @@ def tracks_figure(bases, annotation, delta, labels, item, donor, acceptor):
                       font=dict(family="Arial, sans-serif",color=INK),
                       plot_bgcolor="white",paper_bgcolor="white",dragmode="zoom",
                       hovermode="closest")
-    legend = (f'<span style="color:{REF}"><b>━ REF</b></span>   '
-              f'<span style="color:{ALT}"><b>┄ ALT</b></span>   '
+    ref_line = "━" if delta else "┄"
+    legend = (f'<span style="color:{REF}"><b>{ref_line} REF</b></span>   '
+              f'<span style="color:{ALT}"><b>━ ALT</b></span>   '
               f'■ {band} {start1:,}–{end1:,} · {condition_label} ({strand})')
     if delta:
         legend += f'   <span style="color:{LOSS}"><b>━ ALT − REF</b></span>'

@@ -8,7 +8,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 from rna_threshold_figure import threshold_png
-from viewer_style import KINDS, REF, ALT, INK, MUTED, GAIN, LOSS, GRID, BAND, variant_label
+from viewer_style import ALLELE_LINES, KINDS, REF, ALT, INK, MUTED, GAIN, LOSS, GRID, BAND, variant_label
 
 
 def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand):
@@ -24,9 +24,9 @@ def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand
         if min(end,hi)-max(start,lo) > (hi-lo)*.035:
             fig.add_annotation(x=(max(start,lo)+min(end,hi))/2,y=0,text=f"E{number if strand=='+' else len(exons)+1-number}",
                                showarrow=False,font=dict(color="white",size=10),row=1,col=1)
-    for name,color,dash in [("REF",REF,"solid"),("ALT",ALT,"dash")]:
+    for name, line in ALLELE_LINES.items():
         fig.add_trace(go.Scatter(x=view.index,y=view["rna_seq_"+name],name=name,mode="lines",
-                                 line=dict(color=color,width=2,dash=dash),connectgaps=False,
+                                 line=line, legendrank=0 if name=="REF" else 1, connectgaps=False,
                                  hovertemplate=f"{name}　%{{y:.5f}}<extra></extra>"),row=2,col=1)
     delta = view.rna_seq_ALT-view.rna_seq_REF
     # Plotly closes filled polygons across gaps. Draw each retained span separately.
