@@ -3,12 +3,94 @@ import csv
 import os
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 
 from .cache import identity
 from .charts import render
 from .predict import fetch
 from .run import EYE, GROUP, OUTPUTS, read_run
+
+
+REVIEW = "レビュー対象"
+HITS = "閾値を超えた全候補"
+ALL = "run の全変異・条件"
+
+
+def selection_table(run, cache, mode):
+    if mode != ALL:
+        hits = run.candidates
+        if mode == REVIEW:
+            hits = hits.loc[hits.within_limit.eq("1")]
+        rows = hits[["review_order", "input_id", "gene_name", "requested_condition",
+                     "rna_lfc", "splicing_observed", "review_reasons", "scored_interval"]].copy()
+        for field in ("rna_lfc", "splicing_observed"):
+            rows[field] = pd.to_numeric(rows[field], errors="coerce")
+        return rows
+
+    # Cache only the run-dependent part. Refresh output counts after every batch.
+    if "overview" not in st.session_state:
+        rows = run.overview()
+        keys = []
+        for group in rows[GROUP].itertuples(index=False, name=None):
+            try:
+                keys.append(identity(run.request(*group))[0])
+            except ValueError:
+                keys.append(None)
+        st.session_state.overview = rows, keys
+    rows, keys = st.session_state.overview
+    counts = cache.output_counts()
+    labels = []
+    for key in keys:
+        stored, absent = counts.get(key, (0, 0))
+        label = f"{stored}/{len(OUTPUTS)}"
+        if absent:
+            label += f"（出力なし {absent}）"
+        labels.append(label if key else "入力要確認")
+    overview = rows.assign(保存済み=labels)
+    overview["scored_interval"] = overview.pop("scored_interval")
+    return overview
+
+
+def selected_groups(rows, positions):
+    selected = rows.iloc[positions][GROUP].drop_duplicates()
+    return list(selected.itertuples(index=False, name=None))
+
+
+def single_target(rows):
+    a, b, c = st.columns(3)
+    variant = a.selectbox("変異", rows.input_id.unique())
+    scopes = rows.loc[rows.input_id == variant]
+    conditions = scopes.requested_condition.unique().tolist()
+    condition = b.selectbox("条件", conditions, index=conditions.index(EYE) if EYE in conditions else 0,
+                            format_func=lambda x: f"camera-type eye · {x}" if x == EYE else x)
+    windows = scopes.loc[scopes.requested_condition == condition, "scored_interval"].unique()
+    return variant, condition, c.selectbox("予測窓", windows)
+
+
+def fetch_many(run, cache, targets, names, annotation):
+    """Commit each request independently so retries reuse earlier successes."""
+    by_scope = run.genes.groupby(GROUP, sort=False).indices if run.genes is not None else {}
+    for target in targets:
+        variant, condition, window = target
+        row = {"変異": variant, "条件": condition, "予測窓": window}
+        try:
+            req = run.request(*target)
+            added = cache.ensure(req, names, fetch)
+            genes = None
+            if run.genes is not None:
+                genes = run.genes.iloc[by_scope.get(target, [])].to_json(orient="records")
+            cache.register(req, variant, genes, run.threshold, annotation)
+            status = cache.status(req)
+            absent = [name for name in names if not status[name][0]]
+            note = "出力なし " + ", ".join(absent) if absent else ""
+            row.update(結果="取得済み" if added else "再利用", 新規出力数=len(added), 備考=note)
+        except Exception as exc:
+            # RPC exceptions can carry private request data.
+            reason = ("ALPHA_GENOME_API_KEY を設定してください。" if "ALPHA_GENOME_API_KEY" in str(exc)
+                      else type(exc).__name__)
+            row.update(結果="失敗", 新規出力数=None, 備考=reason)
+        yield row
 
 
 def acquire(cache, rna_page, splice_page):
@@ -19,7 +101,10 @@ def acquire(cache, rna_page, splice_page):
         ann = st.text_input("GENCODE v46 注釈（Feather、任意）", os.getenv("AG2_VIEWER_ANNOTATION",""))
         open_run = st.form_submit_button("run を開く")
     if open_run:
-        st.session_state.pop("source_run",None)
+        st.session_state.pop("source_run", None)
+        st.session_state.pop("last_batch", None)
+        st.session_state.pop("overview", None)
+        st.session_state.run_number = st.session_state.get("run_number", 0) + 1
         try:
             if not run_path.strip():
                 raise ValueError("run フォルダを指定してください。")
@@ -33,54 +118,67 @@ def acquire(cache, rna_page, splice_page):
             st.error(f"入力を確認してください。{exc}")
     if "source_run" not in st.session_state:
         return
+    st.session_state.setdefault("run_number", 0)
     run = st.session_state.source_run
-    groups = run.groups.index.to_frame(index=False)
+    mode = ALL
     if run.candidates is not None:
-        mode = st.radio("選択範囲", ["レビュー対象","閾値を超えた全候補","run の全変異・条件"], horizontal=True)
-        if mode!="run の全変異・条件":
-            hits = run.candidates
-            if mode=="レビュー対象":
-                hits = hits.loc[hits.within_limit.eq("1")]
-            groups = hits[GROUP].drop_duplicates()
-            def pick():
-                selected = st.session_state.hit_table.selection.rows
-                if selected:
-                    row = hits.iloc[selected[0]]
-                    for key in GROUP:
-                        st.session_state[key] = row[key]
-            st.dataframe(hits[["review_order","input_id","gene_name","requested_condition","rna_lfc",
-                               "splicing_observed","review_reasons"]], hide_index=True, width="stretch",
-                         key="hit_table", on_select=pick, selection_mode="single-row")
-    if groups.empty:
+        mode = st.radio("選択範囲", [REVIEW, HITS, ALL], horizontal=True)
+    rows = selection_table(run, cache, mode)
+    if rows.empty:
         st.info("この範囲には候補がありません。")
         return
-    vid = st.selectbox("変異",groups.input_id.unique(),key="input_id")
-    scopes = groups.loc[groups.input_id==vid]
-    conditions = scopes.requested_condition.unique().tolist()
-    cond = st.selectbox("条件",conditions,index=conditions.index(EYE) if EYE in conditions else 0,
-                        key="requested_condition",format_func=lambda x:f"camera-type eye · {x}" if x==EYE else x)
-    windows = scopes.loc[scopes.requested_condition==cond,"scored_interval"].unique()
-    window = st.selectbox("予測窓",windows,key="scored_interval")
-    req = run.request(vid,cond,window)
-    status = cache.status(req)
-    st.caption(f"{req.chromosome}:{req.position:,}　·　REF {len(req.ref):,} bp → ALT {len(req.alt):,} bp　·　{req.model}")
+
+    st.caption("左端のチェックで複数行を選択できます。同じ変異・条件・予測窓の行はまとめて取得します。")
+    event = st.dataframe(
+        rows, hide_index=True, width="stretch", on_select="rerun", selection_mode="multi-row",
+        key=f"targets_{st.session_state.run_number}_{mode}",
+        column_config={
+            "input_id": "変異", "requested_condition": "条件", "scored_interval": "予測窓",
+            "review_order": "順位", "gene_name": "遺伝子", "review_reasons": "レビュー理由",
+            "rna_gene": "最大 |LFC| 遺伝子", "splice_gene": "Splicing 最大遺伝子",
+            "rna_lfc": st.column_config.NumberColumn("RNA LFC", format="%+.5f"),
+            "splicing_observed": st.column_config.NumberColumn("Splicing", format="%.5f"),
+        })
+    targets = selected_groups(rows, event.selection.rows)
+    if not targets:
+        targets = [single_target(rows)]
+    else:
+        st.caption(f"{len(event.selection.rows)} 行を選択中　·　取得対象 {len(targets)} 件")
     names = st.multiselect("取得する出力", OUTPUTS, default=OUTPUTS)
     st.caption("未取得分は位置・REF/ALT・予測窓・条件を AlphaGenome API に送信して取得します。")
-    if st.button("未取得の予測を取得",type="primary",disabled=not names):
-        try:
-            with st.spinner("キャッシュを確認し、未取得分を取得しています。"):
-                added = cache.ensure(req,names,fetch)
-                genes = None
-                if run.genes is not None:
-                    genes = run.genes.loc[(run.genes.input_id==vid)&(run.genes.requested_condition==cond)&
-                                          (run.genes.scored_interval==window)].to_json(orient="records")
-                cache.register(req,vid,genes,run.threshold,st.session_state.get("annotation_path"))
-            status = cache.status(req)
-            st.success(f"{len(added)} 種類の取得結果を保存し、一覧に追加しました。" if added else
-                       "保存済みの予測を一覧に登録しました。API 呼び出しは 0 回です。")
-        except Exception as exc:
-            st.error("ALPHA_GENOME_API_KEY を設定してください。" if "ALPHA_GENOME_API_KEY" in str(exc)
-                     else f"取得または保存に失敗しました（{type(exc).__name__}）。設定を確認して再試行してください。")
+    batch = (st.session_state.run_number, mode, targets, names)
+    label = f"選択した {len(targets)} 件の未取得分を取得" if event.selection.rows else "未取得の予測を取得"
+    if st.button(label, type="primary", disabled=not names):
+        progress = st.progress(0, text="キャッシュを確認しています。")
+        results = []
+        for i, result in enumerate(fetch_many(run, cache, targets, names, st.session_state.annotation_path), 1):
+            results.append(result)
+            progress.progress(i / len(targets), text=f"{i} / {len(targets)} 件完了")
+        st.session_state.last_batch = (batch, results)
+        st.rerun()
+
+    previous, results = st.session_state.get("last_batch", (None, []))
+    if previous == batch:
+        failed = sum(row["結果"] == "失敗" for row in results)
+        if failed:
+            st.warning(f"{len(results)} 件中 {failed} 件が失敗しました。再実行すると保存済みの出力を再利用します。")
+        else:
+            st.success(f"{len(results)} 件を一覧に登録しました。")
+        st.dataframe(results, hide_index=True, width="stretch")
+
+    if len(targets) > 1:
+        target = st.selectbox("取得状況・詳細を確認する対象", targets, format_func="　·　".join)
+    else:
+        target = targets[0]
+    vid, cond, window = target
+    try:
+        req = run.request(*target)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    status = cache.status(req)
+    st.caption(f"{vid}　·　{cond}　·　{window}　·　{req.chromosome}:{req.position:,}　·　"
+               f"REF {len(req.ref):,} bp → ALT {len(req.alt):,} bp　·　{req.model}")
     st.dataframe([{"出力":n,"状態":("保存済み" if status[n][0] else "API に出力なし") if n in status else "未取得",
                    "取得日時 (UTC)":status.get(n,(None,""))[1]} for n in OUTPUTS],hide_index=True,width="stretch")
     entry = (identity(req)[0],vid)

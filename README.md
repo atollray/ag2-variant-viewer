@@ -20,8 +20,10 @@ python -m streamlit run app.py --server.address 127.0.0.1
 1. API キーを環境変数 `ALPHA_GENOME_API_KEY` またはホームディレクトリの `.config/alphagenome/api_key.txt` に設定します。保存済み予測の閲覧にはキーは不要です。
 2. **Get prediction** に scorer の run を指定します。必要なファイルは `request.json`、`variants.tsv`、`requests.tsv`、存在する場合は `rejected.tsv` です。同じ run から生成した `summarize --gene-conditions` または `--review-policy` の summary を追加すると、遺伝子別順位やレビュー候補を表示できます。閾値のない集計では「run の全変異・条件」を選びます。
 3. 遺伝子の位置・転写産物・統合図には [GRCh38 GENCODE v46 注釈（Feather）](https://storage.googleapis.com/alphagenome/reference/gencode/hg38/gencode.v46.annotation.gtf.gz.feather) をローカルに保存し、注釈欄で指定します。run、summary、注釈の初期値をそれぞれ `AG2_VIEWER_RUN`、`AG2_VIEWER_SUMMARY`、`AG2_VIEWER_ANNOTATION` で指定できます。
-4. 候補表の行またはセレクターから1つの変異・条件・窓を選びます。既定は RNA_SEQ とスプライシング3出力すべてです。**未取得の予測を取得**を押すと、未取得分について変異の位置と配列、モデル、条件、窓を AlphaGenome API に送信します。
-5. **RNA_SEQ gene で開く** または **Splicing で開く** を押します。登録済みの候補は再起動後も共通セレクターに残ります。予測だけを先に取得した場合は後から同じ要求に summary と注釈を指定して再登録できます。
+4. 「run の全変異・条件」では、採点が完了した変異・条件・予測窓ごとに1行を表示します。該当スコアが0件の組も含みます。summary があれば、絶対値が最大の符号付き RNA LFC と最大の統合スプライシングスコア、それぞれの遺伝子を表示します。保存済みの列は4出力のうち保存できた数です。
+5. 表の左端で取得したい行を複数選択できます。同じ変異・条件・予測窓の候補遺伝子は1件にまとめます。行を選択していない場合は、表の下のセレクターから1件を指定できます。
+6. 取得ボタンを押すと選択した対象を順に処理します。既定は RNA_SEQ とスプライシング3出力です。未取得分について変異の位置と配列、モデル、条件、窓を AlphaGenome API に送信します。途中で失敗しても次の対象に進み、再実行時は保存済みの出力を再利用します。
+7. 「取得状況・詳細を確認する対象」で1件を選び、**RNA_SEQ gene で開く** または **Splicing で開く** を押します。登録済みの候補は再起動後も共通セレクターに残ります。予測だけを先に取得した場合は後から同じ要求に summary と注釈を指定して再登録できます。
 
 順位・閾値・スプライシング成分は scorer 集計から読みます。統合図では、観測条件に対応する鎖別の donor / acceptor、observed ENCODE total RNA-seq の使用率・接合、paired-end の RNA 被覆を使います。条件・鎖で対応するトラックがない場合は欠測です。個別トラックでは、保存した全トラックをアレルの配列座標で確認できます。
 

@@ -65,6 +65,23 @@ class Run:
 
     threshold: float | None = None
 
+    def overview(self) -> pd.DataFrame:
+        """One row per eligible request window, even when no gene was scored."""
+        rows = self.groups.index.to_frame(index=False)
+        if self.genes is None:
+            return rows
+        for score, label in (("rna_lfc", "rna_gene"), ("splicing_observed", "splice_gene")):
+            values = pd.to_numeric(self.genes[score], errors="coerce")
+            measured = self.genes.loc[values.notna(), GROUP + ["gene_name", "gene_id"]].copy()
+            if measured.empty:
+                continue
+            measured[label] = measured.gene_name.where(measured.gene_name.ne(""), measured.gene_id)
+            measured[score] = values.loc[measured.index]
+            # Keep the sign of the largest absolute RNA effect.
+            best = measured[score].abs().groupby([measured[c] for c in GROUP], sort=False).idxmax()
+            rows = rows.merge(measured.loc[best, GROUP + [label, score]], how="left", on=GROUP)
+        return rows
+
     def request(self, input_id: str, condition: str, interval: str) -> Request:
         key = (input_id, condition, interval)
         if key not in self.groups.index:

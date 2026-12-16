@@ -13,6 +13,8 @@ from filelock import FileLock
 
 from .run import OUTPUTS, Request
 
+SDK_VERSION = version("alphagenome")
+
 
 def cache_directory():
     override = os.environ.get("AG2_VIEWER_CACHE_DIR")
@@ -23,7 +25,7 @@ def cache_directory():
 
 
 def identity(request: Request):
-    record = json.dumps({"format": 1, "sdk_version": version("alphagenome"), **asdict(request)},
+    record = json.dumps({"format": 1, "sdk_version": SDK_VERSION, **asdict(request)},
                         sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(record.encode()).hexdigest(), record
 
@@ -51,6 +53,12 @@ class Cache:
         with closing(self.connect()) as conn:
             return {name: (digest is not None, fetched) for name, digest, fetched in conn.execute(
                 "SELECT output, digest, fetched FROM outputs WHERE id=?", (key,))}
+
+    def output_counts(self):
+        """Count available and absent outputs without reading prediction blobs."""
+        with closing(self.connect()) as conn:
+            return {key: (stored, total - stored) for key, stored, total in conn.execute(
+                "SELECT id, COUNT(digest), COUNT(*) FROM outputs GROUP BY id")}
 
     def ensure(self, request, outputs, fetch):
         names = tuple(dict.fromkeys(outputs))

@@ -8,10 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
+from ag2viewer.acquire import fetch_many, selected_groups
 from ag2viewer.cache import Cache, identity
 from ag2viewer.predict import archive
 from ag2viewer.run import EYE, GROUP, OUTPUTS, Request, read_run
@@ -62,6 +64,56 @@ class RunTests(unittest.TestCase):
         run = read_run(self.root, self.summary)
         self.assertEqual(run.candidates.requested_condition.tolist(), [EYE])
         self.assertEqual(len(run.genes), 2)
+
+    def test_overview_includes_unscored_genes_and_keeps_signed_peak(self):
+        self.assertEqual(len(read_run(self.root).overview()), 2)
+        run = read_run(self.root, self.summary)
+        gene = run.genes.iloc[0].copy()
+        gene.update({"gene_id": "g2", "gene_name": "other gene",
+                     "rna_lfc": "0.1", "splicing_observed": "1.7"})
+        run.genes.loc[len(run.genes)] = gene
+        rows = run.overview()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows.iloc[0].rna_gene, "example gene")
+        self.assertEqual(rows.iloc[0].rna_lfc, -0.2)
+        self.assertEqual(rows.iloc[0].splice_gene, "other gene")
+        self.assertTrue(pd.isna(rows.iloc[1].rna_lfc))
+        self.assertEqual(selected_groups(run.genes, [2, 0, 1]),
+                         [("example", EYE, self.win), ("example", "other", self.win)])
+
+    def test_selection_preserves_distinct_windows_and_ids(self):
+        rows = pd.DataFrame([["a", EYE, self.win], ["b", EYE, self.win],
+                             ["a", EYE, "chr1:10-110:."], ["a", EYE, self.win]], columns=GROUP)
+        self.assertEqual(selected_groups(rows, []), [])
+        self.assertEqual(selected_groups(rows, [1, 2, 0, 3]),
+                         [("b", EYE, self.win), ("a", EYE, "chr1:10-110:."), ("a", EYE, self.win)])
+
+    def test_batch_continues_and_retries_only_missing_outputs(self):
+        run = read_run(self.root, self.summary)
+        cache = Cache(self.root / "cache")
+        targets = selected_groups(run.overview(), [0, 1])
+        cache.ensure(run.request(*targets[0]), OUTPUTS[:1], lambda *_: {"RNA_SEQ": b"existing"})
+        calls = []
+
+        def fetch(req, names):
+            calls.append((req.condition, names))
+            if len(calls) == 1:
+                raise RuntimeError("sensitive RPC details")
+            return dict.fromkeys(names, b"stored")
+
+        with patch("ag2viewer.acquire.fetch", fetch):
+            results = list(fetch_many(run, cache, targets, OUTPUTS, None))
+            self.assertEqual([row["結果"] for row in results], ["失敗", "取得済み"])
+            self.assertNotIn("sensitive", str(results))
+            self.assertEqual(len(cache.library()), 1)
+            retry = list(fetch_many(run, cache, targets, OUTPUTS, None))
+        self.assertEqual([row["結果"] for row in retry], ["取得済み", "再利用"])
+        self.assertEqual(calls, [(EYE, OUTPUTS[1:]), ("other", OUTPUTS), (EYE, OUTPUTS[1:])])
+        self.assertEqual(len(cache.library()), 2)
+        self.assertEqual(list(cache.output_counts().values()), [(4, 0), (4, 0)])
+        for key, variant, condition in cache.library():
+            _, genes, _, _ = cache.saved((key, variant))
+            self.assertEqual([row["requested_condition"] for row in genes], [condition])
 
     def test_wrong_summary(self):
         (self.summary / "summary.json").write_text('{"source_request": {}}')
