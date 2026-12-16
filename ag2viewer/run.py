@@ -65,21 +65,26 @@ class Run:
 
     threshold: float | None = None
 
-    def overview(self) -> pd.DataFrame:
-        """One row per eligible request window, even when no gene was scored."""
-        rows = self.groups.index.to_frame(index=False)
-        if self.genes is None:
+    def overview(self, candidates: pd.DataFrame | None = None) -> pd.DataFrame:
+        """Summarize the genes in scope, preserving the first review rank per window."""
+        if candidates is None:
+            rows = self.groups.index.to_frame(index=False)
+            genes = self.genes
+        else:
+            rows = candidates[GROUP].drop_duplicates().reset_index(drop=True)
+            genes = candidates
+        if genes is None:
             return rows
         for score, label in (("rna_lfc", "rna_gene"), ("splicing_observed", "splice_gene")):
-            values = pd.to_numeric(self.genes[score], errors="coerce")
-            measured = self.genes.loc[values.notna(), GROUP + ["gene_name", "gene_id"]].copy()
-            if measured.empty:
-                continue
+            values = pd.to_numeric(genes[score], errors="coerce")
+            measured = genes.loc[values.notna(), GROUP + ["gene_name", "gene_id"]].copy()
             measured[label] = measured.gene_name.where(measured.gene_name.ne(""), measured.gene_id)
             measured[score] = values.loc[measured.index]
-            # Keep the sign of the largest absolute RNA effect.
-            best = measured[score].abs().groupby([measured[c] for c in GROUP], sort=False).idxmax()
-            rows = rows.merge(measured.loc[best, GROUP + [label, score]], how="left", on=GROUP)
+            rank = measured[score].abs() if score == "rna_lfc" else measured[score]
+            best = rank.groupby([measured[c] for c in GROUP], sort=False).idxmax()
+            rows = rows.merge(measured.loc[best, GROUP + [label, score]], how="left", on=GROUP, sort=False)
+        counts = genes.groupby(GROUP, sort=False).gene_id.nunique()
+        rows["gene_count"] = counts.reindex(pd.MultiIndex.from_frame(rows[GROUP]), fill_value=0).to_numpy()
         return rows
 
     def request(self, input_id: str, condition: str, interval: str) -> Request:

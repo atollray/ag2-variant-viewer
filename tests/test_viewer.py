@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from ag2viewer.acquire import fetch_many, selected_groups
+from ag2viewer.acquire import ALL, HITS, REVIEW, fetch_many, gene_details, genes_in_scope, selected_groups
 from ag2viewer.cache import Cache, identity
 from ag2viewer.predict import archive
 from ag2viewer.run import EYE, GROUP, OUTPUTS, Request, read_run
@@ -87,6 +87,37 @@ class RunTests(unittest.TestCase):
         self.assertEqual(selected_groups(rows, []), [])
         self.assertEqual(selected_groups(rows, [1, 2, 0, 3]),
                          [("b", EYE, self.win), ("a", EYE, "chr1:10-110:."), ("a", EYE, self.win)])
+
+    def test_candidate_scopes_keep_only_eligible_genes_and_one_row_per_request(self):
+        write_table(self.summary / "gene_conditions.tsv",
+                    GROUP + ["gene_id", "gene_name", "rna_lfc", "splicing_observed", "review_reasons"],
+                    [["example", EYE, self.win, "a", "A", -0.8, "", "rna"],
+                     ["example", EYE, self.win, "b", "B", 0.6, 1.2, "splicing"],
+                     ["example", EYE, self.win, "c", "C", -1.1, 2.4, "rna"],
+                     ["example", EYE, self.win, "d", "D", 0.1, 0.2, ""],
+                     ["example", "other", self.win, "a", "A", -0.9, 4, "rna"]])
+        write_table(self.summary / "review_pairs.tsv", ["input_id", "gene_id", "review_order", "within_limit"],
+                    [["example", "a", 1, 1], ["example", "b", 2, 1], ["example", "c", 3, 0]])
+        run = read_run(self.root, self.summary)
+        for mode, count, rna, splice in [(REVIEW, 2, "A", "B"), (HITS, 3, "C", "C"), (ALL, 4, "C", "C")]:
+            with self.subTest(mode=mode):
+                genes = genes_in_scope(run, mode)
+                rows = run.overview(None if mode == ALL else genes)
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows.gene_count.tolist(), [count, 1])
+                self.assertEqual((rows.iloc[0].rna_gene, rows.iloc[0].splice_gene), (rna, splice))
+                self.assertLess(rows.iloc[0].rna_lfc, 0)
+                details = gene_details(genes, selected_groups(rows, [0]))
+                self.assertEqual(details.gene_id.tolist(), list("abcd")[:count])
+                self.assertEqual(len(gene_details(genes, selected_groups(rows, [0, 1]))), count + 1)
+
+    def test_missing_scores_and_empty_candidate_list(self):
+        run = read_run(self.root, self.summary)
+        rows = run.overview(run.candidates)
+        self.assertTrue(pd.isna(rows.iloc[0].splice_gene))
+        self.assertTrue(run.overview(run.candidates.iloc[:0]).empty)
+        run.genes = run.genes.iloc[:0]
+        self.assertEqual(run.overview().gene_count.tolist(), [0, 0])
 
     def test_batch_continues_and_retries_only_missing_outputs(self):
         run = read_run(self.root, self.summary)

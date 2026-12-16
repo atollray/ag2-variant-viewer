@@ -17,28 +17,39 @@ HITS = "閾値を超えた全候補"
 ALL = "run の全変異・条件"
 
 
-def selection_table(run, cache, mode):
-    if mode != ALL:
-        hits = run.candidates
-        if mode == REVIEW:
-            hits = hits.loc[hits.within_limit.eq("1")]
-        rows = hits[["review_order", "input_id", "gene_name", "requested_condition",
-                     "rna_lfc", "splicing_observed", "review_reasons", "scored_interval"]].copy()
-        for field in ("rna_lfc", "splicing_observed"):
-            rows[field] = pd.to_numeric(rows[field], errors="coerce")
-        return rows
+def genes_in_scope(run, mode):
+    if mode == ALL:
+        return run.genes
+    if mode == REVIEW:
+        return run.candidates.loc[run.candidates.within_limit.eq("1")]
+    return run.candidates
 
+
+def gene_details(genes, targets):
+    matches = pd.MultiIndex.from_frame(genes[GROUP]).isin(targets)
+    fields = ["input_id", "requested_condition", "gene_name", "gene_id", "rna_lfc",
+              "splicing_observed", "review_reasons", "scored_interval"]
+    if "review_order" in genes:
+        fields.insert(0, "review_order")
+    detail = genes.loc[matches, fields].copy()
+    for field in ("rna_lfc", "splicing_observed"):
+        detail[field] = pd.to_numeric(detail[field], errors="coerce")
+    return detail
+
+
+def selection_table(run, cache, mode):
     # Cache only the run-dependent part. Refresh output counts after every batch.
-    if "overview" not in st.session_state:
-        rows = run.overview()
+    if "overview" not in st.session_state or st.session_state.overview[0] != mode:
+        genes = genes_in_scope(run, mode)
+        rows = run.overview(None if mode == ALL else genes)
         keys = []
         for group in rows[GROUP].itertuples(index=False, name=None):
             try:
                 keys.append(identity(run.request(*group))[0])
             except ValueError:
                 keys.append(None)
-        st.session_state.overview = rows, keys
-    rows, keys = st.session_state.overview
+        st.session_state.overview = mode, rows, keys, genes
+    _, rows, keys, genes = st.session_state.overview
     counts = cache.output_counts()
     labels = []
     for key in keys:
@@ -49,7 +60,7 @@ def selection_table(run, cache, mode):
         labels.append(label if key else "入力要確認")
     overview = rows.assign(保存済み=labels)
     overview["scored_interval"] = overview.pop("scored_interval")
-    return overview
+    return overview, genes
 
 
 def selected_groups(rows, positions):
@@ -123,27 +134,36 @@ def acquire(cache, rna_page, splice_page):
     mode = ALL
     if run.candidates is not None:
         mode = st.radio("選択範囲", [REVIEW, HITS, ALL], horizontal=True)
-    rows = selection_table(run, cache, mode)
+    rows, genes = selection_table(run, cache, mode)
     if rows.empty:
         st.info("この範囲には候補がありません。")
         return
 
-    st.caption("左端のチェックで複数行を選択できます。同じ変異・条件・予測窓の行はまとめて取得します。")
+    st.caption(f"{len(rows):,} 件　·　変異・条件・予測窓ごとに1行。左端のチェックで複数選択できます。")
+    columns = {
+        "input_id": "変異", "requested_condition": "条件", "scored_interval": "予測窓",
+        "review_order": "順位", "gene_name": "遺伝子", "gene_id": "Ensembl ID",
+        "review_reasons": "レビュー理由", "gene_count": "該当遺伝子数",
+        "rna_gene": "最大 |LFC| 遺伝子", "splice_gene": "Splicing 最大遺伝子",
+        "rna_lfc": st.column_config.NumberColumn("RNA LFC", format="%+.5f"),
+        "splicing_observed": st.column_config.NumberColumn("Splicing", format="%.5f"),
+    }
     event = st.dataframe(
         rows, hide_index=True, width="stretch", on_select="rerun", selection_mode="multi-row",
-        key=f"targets_{st.session_state.run_number}_{mode}",
-        column_config={
-            "input_id": "変異", "requested_condition": "条件", "scored_interval": "予測窓",
-            "review_order": "順位", "gene_name": "遺伝子", "review_reasons": "レビュー理由",
-            "rna_gene": "最大 |LFC| 遺伝子", "splice_gene": "Splicing 最大遺伝子",
-            "rna_lfc": st.column_config.NumberColumn("RNA LFC", format="%+.5f"),
-            "splicing_observed": st.column_config.NumberColumn("Splicing", format="%.5f"),
-        })
+        key=f"targets_{st.session_state.run_number}_{mode}", column_config=columns)
     targets = selected_groups(rows, event.selection.rows)
     if not targets:
         targets = [single_target(rows)]
     else:
-        st.caption(f"{len(event.selection.rows)} 行を選択中　·　取得対象 {len(targets)} 件")
+        st.caption(f"取得対象 {len(targets)} 件を選択中")
+    if genes is not None:
+        panel = st.expander("該当遺伝子の詳細", on_change="rerun")
+        if panel.open:
+            detail = gene_details(genes, targets)
+            if detail.empty:
+                panel.info("選択した対象の遺伝子別スコアはありません。")
+            else:
+                panel.dataframe(detail, hide_index=True, width="stretch", column_config=columns)
     names = st.multiselect("取得する出力", OUTPUTS, default=OUTPUTS)
     st.caption("未取得分は位置・REF/ALT・予測窓・条件を AlphaGenome API に送信して取得します。")
     batch = (st.session_state.run_number, mode, targets, names)
