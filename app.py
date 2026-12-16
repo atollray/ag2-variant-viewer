@@ -225,12 +225,11 @@ def show_joint_tracks(item):
     gene=item["splice_gene"]
     st.subheader(f"{gene} のスプライシング予測")
     st.caption(f"{chrom}:{item['start']:,}–{item['end']:,}　·　GRCh38　·　{item['condition_label']}　·　{strand} 鎖")
-    c1,c2,c3=st.columns(3)
-    c1.metric("遺伝子別の統合スプライシング最大値",f"{item['splice']:.3f}")
-    c2.metric("同じSVの最大 |LFC| 遺伝子",item["top_gene"])
-    c3.metric("その遺伝子の RNA_SEQ LFC",f"{item['lfc']:+.3f}")
-    sites,usage,junc=item["components"]
-    st.caption(f"{gene} の成分　部位 {sites:.3f}　／　使用率 {usage:.3f}　／　接合 {junc:.3f}。統合値 = 部位 + 使用率 + 接合 / 5。")
+    sites, usage, junc = item["components"]
+    score, components = st.columns([1, 2], vertical_alignment="center")
+    score.metric("遺伝子別の統合スプライシング最大値", f"{item['splice']:.3f}")
+    components.caption(f"{gene} の成分　部位 {sites:.3f}　／　使用率 {usage:.3f}　／　接合 {junc:.3f}。"
+                       "統合値 = 部位 + 使用率 + 接合 / 5。")
     paired=junctions.dropna(subset=["ALT − REF"]).copy()
     # Choose the largest paired absolute change; a missing junction has no delta.
     focus=paired.loc[paired["ALT − REF"].abs().idxmax()] if len(paired) else None
@@ -249,8 +248,10 @@ def show_joint_tracks(item):
     transcripts=a.multiselect("転写産物（GENCODE v46）",options,default=options[:2],
                               key=f"splice_tx_multi_{case}")
     scope=b.radio("表示範囲",["遺伝子全体","注目部位周辺","変異周辺"],horizontal=True,key=f"splice_scope_{case}")
-    mode=st.segmented_control("塩基別トラック",["REF / ALT","ALT − REF"],default="REF / ALT",key="splice_joint_mode")
-    labels=st.toggle("数値を図中に表示",value=True,key="splice_joint_labels")
+    with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
+        mode = st.segmented_control("塩基別トラック", ["REF / ALT", "ALT − REF"],
+                                    default="REF / ALT", key="splice_joint_mode")
+        labels = st.toggle("数値を図中に表示", value=True, key="splice_joint_labels")
     view=frame
     if scope=="変異周辺":
         local=None if pred else item["tracks_directory"]/"sv-region"
