@@ -149,10 +149,12 @@ header[data-testid="stHeader"]{background:white}
 .hero{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:2px 0}
 .symbol,.variant{font:600 18px/1.4 Arial,Meiryo,sans-serif;color:#31333f}
 .meta,.summary small{color:#656a76;font-size:12px}
-.summaries{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:4px 0 8px}
-.summary{background:#f7f8fb;border:1px solid #e6e8ef;border-radius:8px;padding:12px 16px;color:#31333f;font-size:14px}
-.summary strong{font:600 23px/1.5 Arial,sans-serif;font-variant-numeric:tabular-nums}
-.splice-head,.site-values,.site-title{display:flex;align-items:baseline;justify-content:space-between;gap:4px 12px;flex-wrap:wrap}
+.summaries,.site-cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 0}
+.summary{padding:0 14px;color:#31333f;font-size:13px;line-height:1.55;font-variant-numeric:tabular-nums}
+.summary+.summary{border-left:1px solid #e6e8ef}
+.summary:first-child{padding-left:0}.summary:last-child{padding-right:0}
+.summary strong{font:600 16px/1.4 Arial,sans-serif}
+.splice-head,.site-title{display:flex;align-items:baseline;justify-content:space-between;gap:4px 12px;flex-wrap:wrap}
 .splice-head strong{font-size:19px}
 .splice-score{display:flex;align-items:baseline;gap:3px 18px;flex-wrap:wrap;font-size:15px;color:#525764;font-variant-numeric:tabular-nums}
 .splice-score span{white-space:nowrap}
@@ -161,15 +163,20 @@ header[data-testid="stHeader"]{background:white}
 .splice-score .total b{font-size:20px;font-weight:700}
 .site-title{margin:10px 0 5px;font-size:12px;font-weight:400;color:#656a76}
 @media(max-width:500px){.splice-score{column-gap:12px}.splice-score .total{width:100%;border:0}}
-.site-cards{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
-.site-card{padding:10px 13px}.site-card b{font:600 15px Arial,sans-serif}
-.site-values{gap:0 6px;font:14px Arial,sans-serif;font-variant-numeric:tabular-nums}
-.site-values strong{font-size:clamp(19px,2vw,24px)}.site-values span{white-space:nowrap}
-@media(max-width:1030px){.site-cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:500px){.site-card{padding:8px}.site-card b{font-size:13px}.site-values span{font-size:12px}}
-.ref{color:#0068c9}.alt{color:#c22929}.arrow{color:#858994;font-size:16px;margin:0 7px}
+.site-cards{grid-template-columns:repeat(4,minmax(0,1fr));margin-top:8px}
+.site-card{display:grid;grid-template-columns:auto auto;justify-content:space-between;align-items:baseline;gap:2px 6px}
+.site-card b{font:500 13px Arial,sans-serif}
+.site-values{display:contents}
+.site-values strong,.site-card small{text-align:right}
+.site-values span{font-size:12px;color:#525764}
+.ref{color:#0068c9}.alt{color:#c22929}.arrow{color:#858994;font-size:13px;margin:0 6px}
+@media(max-width:1090px){
+.site-cards{grid-template-columns:repeat(2,minmax(0,1fr))}
+.site-card:nth-child(odd){border-left:0;padding-left:0}.site-card:nth-child(even){padding-right:0}
+}
+@media(max-width:530px){.site-cards{grid-template-columns:1fr}.site-cards .site-card{border:0;padding:0}}
 .stMain h3{font-size:1.1rem;font-weight:600}.stMain [data-testid="stCaptionContainer"] p{color:#656a76;font-size:.78rem;line-height:1.45}
-@media(max-width:750px){.stMainBlockContainer{padding:4rem .9rem 1.5rem}.summaries{grid-template-columns:1fr;gap:6px}.summary{padding:8px 12px}}
+@media(max-width:750px){.stMainBlockContainer{padding:4rem .9rem 1.5rem}.summaries{grid-template-columns:1fr;gap:6px}.summaries .summary{border:0;padding:0}}
 </style>""")
 def splicing_page():
     pred = current.get("prediction")
@@ -294,7 +301,7 @@ def show_joint_tracks(item):
     focus=paired.loc[paired["ALT − REF"].abs().idxmax()] if len(paired) else None
     donor=int(focus.donor) if focus is not None else None
     acceptor=int(focus.acceptor) if focus is not None else None
-    with st.expander("注目接合のシグナル・使用率"):
+    with st.expander("注目接合のシグナル・使用率", type="compact"):
         if focus is not None:
             cards=[junction_card("注目接合のシグナル",focus.REF,focus.ALT,"REF → ALT")]
             for label,pos in [("Donor 使用率",donor),("Acceptor 使用率",acceptor)]:
