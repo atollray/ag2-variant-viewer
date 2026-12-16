@@ -7,14 +7,15 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
+from ag2viewer.detail import display_bounds
 from rna_threshold_figure import threshold_png
 from viewer_style import ALLELE_LINES, KINDS, REF, ALT, INK, MUTED, GAIN, LOSS, GRID, BAND, variant_label
 
 
-def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand):
+def coverage_chart(view, exons, transcript, deletion, symbol, chromosome, strand, bounds):
     fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=.065,
                         row_heights=[.11,.55,.34])
-    lo, hi = int(view.index.min()), int(view.index.max())
+    lo, hi = bounds
     fig.add_trace(go.Scatter(x=[exons[0][0], exons[-1][1]], y=[0,0], mode="lines",
                              line=dict(color=INK,width=1), hoverinfo="skip",showlegend=False),row=1,col=1)
     for number,(start,end) in enumerate(exons,1):
@@ -191,13 +192,13 @@ def show_region_coverage(item, gene, locus, deletion, window, case, variant_type
     tx = a.selectbox("表示する転写産物",sorted(transcripts),key=f"tx_{ui_key}_{gene.gene_id}")
     exons = transcripts[tx]
     window_start, window_end = map(int, window.split(":")[1].split("-"))
-    lo = max(window_start+1, int(locus.start1)-90)
-    hi = min(window_end, int(locus.end1)+90)
+    lo, hi = display_bounds(locus.start1, locus.end1, "gene")
+    lo, hi = max(window_start+1, lo), min(window_end, hi)
     left,right = deletion
     gene_lo,gene_hi=lo,hi
     if scope=="変異周辺":
-        plot_lo=max(window_start+1,left-110)
-        plot_hi=min(window_end,right+110)
+        plot_lo, plot_hi = display_bounds(left, right, "variant")
+        plot_lo, plot_hi = max(window_start+1, plot_lo), min(window_end, plot_hi)
         lo,hi=min(lo,plot_lo),max(hi,plot_hi)
     else:
         plot_lo,plot_hi=lo,hi
@@ -234,7 +235,8 @@ def show_region_coverage(item, gene, locus, deletion, window, case, variant_type
     segment = (x>=left).astype(int)+(x>right).astype(int)
     chart = view.assign(position=x).groupby([segment,(x-plot_lo)//width]).mean().set_index("position")
     bases=bases.loc[gene_lo:gene_hi]
-    st.plotly_chart(coverage_chart(chart,exons,tx,deletion,gene.gene_name,locus.chromosome,locus.strand),
+    st.plotly_chart(coverage_chart(chart,exons,tx,deletion,gene.gene_name,locus.chromosome,locus.strand,
+                                  (plot_lo, plot_hi)),
                     theme=None,width="stretch",config={"displaylogo":False,"toImageButtonOptions":{
                         "filename":f"{case}_{gene.gene_id}_{tx}","scale":2}})
     alignment = ("帯は重複元区間。ALTは第1コピーを参照座標に対応させ、挿入された第2コピーを除いて表示。"

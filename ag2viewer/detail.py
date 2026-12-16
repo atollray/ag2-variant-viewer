@@ -1,6 +1,7 @@
 """Adapt saved SDK arrays to the reference-coordinate views used by prepared cases."""
 import io
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,22 @@ import pyarrow.compute as pc
 import streamlit as st
 
 from .run import EYE
+
+
+def display_bounds(start, end, scope):
+    """Pad a 1-based inclusive interval. Round each flank up to a whole base."""
+    percent, minimum = {"gene": (5, 90), "junction": (20, 250), "variant": (20, 110)}[scope]
+    length = int(end) - int(start) + 1
+    flank = max(minimum, math.ceil(length * percent / 100))
+    return int(start) - flank, int(end) + flank
+
+
+def extend_tracks(primary, extra):
+    """Extend a saved track only across overlapping or immediately adjacent bases."""
+    first, last = primary.index[0], primary.index[-1]
+    if extra.empty or extra.index[-1] < first - 1 or extra.index[0] > last + 1:
+        return primary
+    return pd.concat([extra.loc[:first-1], primary, extra.loc[last+1:]])
 
 
 @dataclass(frozen=True)
@@ -151,9 +168,8 @@ class Prediction:
     def coverage(self, pos, strand):
         return self.signals("RNA_SEQ", {"rna_seq": {"strand":strand, "endedness":"paired", **ASSAY}}, pos)
 
-    def splice_frame(self, item, region=False):
-        locus = self.loci.loc[item["splice_id"]]
-        lo, hi = ((item["start"]-110, item["end"]+110) if region else (locus.start1-90,locus.end1+90))
+    def splice_frame(self, item, bounds):
+        lo, hi = bounds
         pos = np.arange(max(lo,self.req.start+1), min(hi,self.req.end)+1, dtype=np.int64)
         strand = item["strand"]
         signals = self.signals("SPLICE_SITES",{t:{"strand":strand,"splice_site_type":t} for t in

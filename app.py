@@ -10,7 +10,7 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 from ag2viewer.cache import Cache, cache_directory
-from ag2viewer.detail import Prediction
+from ag2viewer.detail import Prediction, display_bounds, extend_tracks
 from ag2viewer.acquire import acquire, raw_panel
 from ag2viewer.run import OUTPUTS
 from viewer_style import KINDS, variant_label
@@ -212,11 +212,17 @@ def show_joint_tracks(item):
     case=item.get("widget_id",item["case"])
     pred=item.get("prediction")
     if pred:
-        frame,junctions=pred.splice_frame(item)
-        tx=pred.transcripts.get(item["splice_id"],{})
+        locus = pred.loci.loc[item["splice_id"]]
+        tx = pred.transcripts.get(item["splice_id"], {})
     else:
-        frame,junctions=read_joint(item["tracks_directory"])
+        loci = pd.read_csv(item["directory"]/"gene-loci.tsv", sep="\t").set_index("gene_id")
+        locus = loci.loc[item["splice_id"]]
         tx=json.loads((item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig"))[item["splice_id"]]
+    gene_bounds = display_bounds(locus.start1, locus.end1, "gene")
+    if pred:
+        frame, junctions = pred.splice_frame(item, gene_bounds)
+    else:
+        frame, junctions = read_joint(item["tracks_directory"])
     if frame.empty:
         st.info("この遺伝子は予測窓の範囲外です。")
         return
@@ -232,7 +238,9 @@ def show_joint_tracks(item):
     score.metric("遺伝子別の統合スプライシング最大値", f"{item['splice']:.3f}")
     components.caption(f"{gene} の成分　部位 {sites:.3f}　／　使用率 {usage:.3f}　／　接合 {junc:.3f}。"
                        "統合値 = 部位 + 使用率 + 接合 / 5。")
-    paired=junctions.dropna(subset=["ALT − REF"]).copy()
+    # Keep the focus anchored to the original gene neighborhood as the display expands.
+    focus_lo, focus_hi = int(locus.start1) - 90, int(locus.end1) + 90
+    paired = junctions.loc[(junctions.left >= focus_lo) & (junctions.right <= focus_hi)].dropna(subset=["ALT − REF"])
     # Choose the largest paired absolute change; a missing junction has no delta.
     focus=paired.loc[paired["ALT − REF"].abs().idxmax()] if len(paired) else None
     donor=int(focus.donor) if focus is not None else None
@@ -254,21 +262,36 @@ def show_joint_tracks(item):
         mode = st.segmented_control("塩基別トラック", ["REF / ALT", "ALT − REF"],
                                     default="REF / ALT", key="splice_joint_mode")
         labels = st.toggle("数値を図中に表示", value=True, key="splice_joint_labels")
-    view=frame
-    if scope=="変異周辺":
-        local=None if pred else item["tracks_directory"]/"sv-region"
-        if pred or (local/"tracks.npz").is_file():
-            view,regional_junctions=pred.splice_frame(item,region=True) if pred else read_joint(local)
-            junctions=pd.concat([junctions,regional_junctions]).drop_duplicates(subset=["left","right"])
-        else:
-            view=frame.loc[item["start"]-110:item["end"]+110]
-    elif scope=="注目部位周辺":
+    lo, hi = gene_bounds
+    if scope == "変異周辺":
+        lo, hi = display_bounds(item["start"], item["end"], "variant")
+    elif scope == "注目部位周辺":
         if focus is not None:
-            l,r=int(focus.left),int(focus.right)
+            left, right = int(focus.left), int(focus.right)
         else:
-            diff=(frame.splice_site_usage_ALT-frame.splice_site_usage_REF).abs().dropna()
-            l=r=int(diff.idxmax()) if len(diff) else int(frame.index[len(frame)//2])
-        view=frame.loc[l-250:r+250]
+            core = frame.loc[focus_lo:focus_hi]
+            if core.empty:
+                core = frame
+            diff = (core.splice_site_usage_ALT - core.splice_site_usage_REF).abs().dropna()
+            left = right = int(diff.idxmax()) if len(diff) else int(core.index[len(core)//2])
+        lo, hi = display_bounds(left, right, "junction")
+
+    if pred:
+        lo, hi = max(lo, pred.req.start + 1), min(hi, pred.req.end)
+    if lo < frame.index[0] or hi > frame.index[-1]:
+        if pred:
+            frame, regional = pred.splice_frame(item, (lo, hi))
+            junctions = pd.concat([junctions, regional]).drop_duplicates(subset=["left", "right"])
+        else:
+            local = item["tracks_directory"]/"sv-region"
+            if (local/"tracks.npz").is_file():
+                variant_frame, regional = read_joint(local)
+                if scope == "変異周辺":
+                    frame = extend_tracks(variant_frame, frame)
+                else:
+                    frame = extend_tracks(frame, variant_frame)
+                junctions = pd.concat([junctions, regional]).drop_duplicates(subset=["left", "right"])
+    view = frame.loc[lo:hi]
     if view.empty:
         st.info("この範囲の塩基別予測は保存されていません。")
         return
@@ -286,7 +309,7 @@ def show_joint_tracks(item):
                     "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing","scale":2}})
     st.caption("表示範囲に重なる接合のうち、各アレルのシグナルが0.5以上の弧をすべて表示。"
                "注目接合は、遺伝子範囲±90 bp内に両端があり、両アレルに値がある接合のうち絶対差最大の1組。"
-               "遺伝子全体は予測窓の範囲内。広域描画では区画ごとに極値を保持。")
+               "表示は保存範囲内。広域描画では区画ごとに極値を保持。")
     if item["kind"] in ("SV_DUP", "SV_DEL"):
         st.caption("重複区間の塩基別ALTは第1コピーを参照座標に表示。" if item["kind"]=="SV_DUP"
                else "欠失区間に対応するALTの塩基別値は欠測。")

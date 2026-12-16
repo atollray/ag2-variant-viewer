@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from ag2viewer.cache import Cache
-from ag2viewer.detail import Prediction, changed_alleles, track_column, variant_span
+from ag2viewer.detail import Prediction, changed_alleles, display_bounds, extend_tracks, track_column, variant_span
 from ag2viewer.predict import archive
 from ag2viewer.run import EYE, Request
 
@@ -17,6 +17,24 @@ from ag2viewer.run import EYE, Request
 class DetailTests(unittest.TestCase):
     def setUp(self):
         self.req = Request("GRCh38","HOMO_SAPIENS","ALL_FOLDS","chr1",3,"ACT","A",0,10,EYE)
+
+    def test_display_flanks_use_inclusive_length_and_round_up(self):
+        for scope, length, margin in [
+            ("gene", 100, 90), ("gene", 2001, 101),
+            ("junction", 1, 250), ("junction", 1251, 251),
+            ("variant", 74, 110), ("variant", 9919, 1984),
+        ]:
+            with self.subTest(scope=scope, length=length):
+                start, end = 5000, 5000 + length - 1
+                self.assertEqual(display_bounds(start, end, scope), (start - margin, end + margin))
+
+    def test_saved_tracks_extend_without_overwriting_or_crossing_a_gap(self):
+        main = pd.DataFrame({"value": [1, 2, 3]}, index=[5, 6, 7])
+        adjacent = pd.DataFrame({"value": [4, 5]}, index=[8, 9])
+        overlap = pd.DataFrame({"value": [0, 99]}, index=[4, 5])
+        self.assertEqual(extend_tracks(main, adjacent).value.tolist(), [1, 2, 3, 4, 5])
+        self.assertEqual(extend_tracks(main, overlap).value.tolist(), [0, 1, 2, 3])
+        pd.testing.assert_frame_equal(extend_tracks(main, adjacent.iloc[1:]), main)
 
     def test_deletion_and_right_anchored_deletion(self):
         for req in [self.req, replace(self.req,position=4,ref="CTG",alt="G")]:
