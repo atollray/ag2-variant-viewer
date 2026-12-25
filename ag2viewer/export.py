@@ -23,6 +23,8 @@ from .splicing import MODES, REGIONS, NoTrackData
 
 # Bump when selection, coordinates or visual defaults change.
 EXPORT_VERSION = 2
+# Only delta panels changed when RNA coverage switched to the two native values.
+DELTA_VERSION = 3
 FIELDS = (
     "case",
     "condition",
@@ -255,7 +257,7 @@ def export(cache, targets, options, output, progress=None):
                 row = dict(
                     metadata,
                     panel=panel.name,
-                    version=f"{EXPORT_VERSION}/plotly-{plotly.__version__}",
+                    version=f"{DELTA_VERSION if panel.mode == 'delta' else EXPORT_VERSION}/plotly-{plotly.__version__}",
                     labels=options.labels if panel.kind == "splicing" else "",
                     scale=options.scale if panel.kind != "rna" else "160dpi",
                 )

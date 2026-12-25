@@ -191,7 +191,7 @@ def show_joint_tracks(item):
                     "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing",
                                             "width":PNG_WIDTH,"height":fig.layout.height,"scale":2}})
     if mode == "ALT − REF":
-        st.caption("青緑は増加、紫は低下。▲▼は遺伝子内の最大変化点。"
+        st.caption("RNA-seq 被覆は REF（青破線）と ALT（赤実線）の予測値です。部位確率と使用率の差分では青緑は増加、紫は低下。▲▼は遺伝子内の最大変化点。"
                    f"○はそれ以外で |ALT − REF| ≥ {EXTRA_PEAK_MIN:.2f} の局所ピークです（表示用の基準）。"
                    "Gain は部位確率の上昇を示し、新しい接合の成立を意味しません。")
     if labeled < total:

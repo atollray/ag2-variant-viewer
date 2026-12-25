@@ -41,7 +41,8 @@ def show_export(cache, catalog):
     plots = st.multiselect("出力する図", list(names), default=["splicing"], format_func=names.get)
     a, b = st.columns(2)
     regions = a.multiselect("表示範囲", list(REGIONS), default=["gene"], format_func=REGIONS.get)
-    modes = b.multiselect("Splicing の表示モード", list(MODES), default=["delta"], format_func=MODES.get)
+    modes = b.multiselect("Splicing の表示モード", list(MODES), default=["delta"], format_func=MODES.get,
+                          help="どちらのモードでも RNA-seq 被覆は REF と ALT の予測値を2本の線で表示します。")
     if "coverage" in plots or "rna" in plots:
         st.caption("RNA の一覧図は閾値通過がある場合のみ、被覆図は遺伝子全体と変異周辺に対応します。")
     a, b, c = st.columns(3)

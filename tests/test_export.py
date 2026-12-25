@@ -71,6 +71,36 @@ class ExportTests(unittest.TestCase):
     def run_batch(self, options=Options(), targets=None, **kwargs):
         return export(None, targets or [self.target], options, self.root, **kwargs)
 
+    def test_delta_panel_preserves_rna_values_and_allele_gaps(self):
+        from ag2viewer.splicing import prepare_region, prepare_splicing, splicing_figure
+        from viewer_style import ALLELE_LINES
+
+        data = prepare_splicing(self.target.prepared)
+        region = prepare_region(data, "遺伝子全体")
+        region.draw = region.draw.copy()
+        region.draw["rna_seq_REF"] = 11.0
+        region.draw["rna_seq_ALT"] = 3.5
+        region.draw.loc[22:24, "rna_seq_ALT"] = np.nan
+        region.draw.loc[30, "rna_seq_REF"] = np.nan
+        for delta in (True, False):
+            fig, _, _ = splicing_figure(data, region, delta=delta)
+            rna = [t for t in fig.data if t.yaxis == "y7"]
+            self.assertEqual([t.name for t in rna], ["ALT", "REF"])
+            for line in rna:
+                np.testing.assert_equal(line.y, region.draw["rna_seq_" + line.name].to_numpy())
+                self.assertEqual(line.line.dash, ALLELE_LINES[line.name]["dash"])
+                self.assertEqual(line.line.color, ALLELE_LINES[line.name]["color"])
+                self.assertFalse(line.connectgaps)
+            for axis in ("y4", "y5", "y6"):
+                names = {t.name for t in fig.data if t.yaxis == axis}
+                self.assertEqual("ALT − REF" in names, delta)
+
+    def test_only_splicing_delta_requires_reexport(self):
+        opts = Options(("splicing", "coverage"), ("gene",), ("delta", "alleles"))
+        with patch("ag2viewer.export.DELTA_VERSION", 2):
+            self.run_batch(opts)
+        self.assertEqual([r["status"] for r in self.run_batch(opts)], ["written", "reused", "reused"])
+
     def test_regions_share_one_selection_and_one_preparation(self):
         from ag2viewer.figures import prepare_splicing
 

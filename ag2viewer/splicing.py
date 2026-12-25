@@ -29,7 +29,6 @@ from .splice_sites import (
     EXTRA_PEAK_MIN,
     layout_site,
     mark_changes,
-    signed_lines,
     signed_stems,
     site_changes,
 )
@@ -99,18 +98,20 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
     coordinate = "%{customdata}" if axis.size else "%{x:,.0f}"
     for row,(key,title) in enumerate(TRACKS.items(),4):
         is_site = key in sites
-        if delta and is_site:
+        use_delta = delta and key != "rna_seq"
+        if delta and key == "rna_seq":
+            title = "RNA-seq<br>coverage<br>REF / ALT"
+        if use_delta and is_site:
             title = f"{key.title()} gain / loss"
         row_title(row, title)
         ref, alt = bases[key+"_REF"], bases[key+"_ALT"]
         points = {"splice_site_usage":[donor,acceptor]}
-        if delta:
+        if use_delta:
             diff = alt - ref
-            segments = signed_lines if key == 'rna_seq' else signed_stems
-            for x, y, color in segments(bases.index, diff):
+            for x, y, color in signed_stems(bases.index, diff):
                 fig.add_trace(go.Scatter(x=x, y=y, mode="lines", line=dict(color=color,width=2),
                                          connectgaps=False, hoverinfo="skip"), row=row, col=1)
-            # Hover only at real bases, never on interpolated zero crossings or stem bases.
+            # Hover only at real bases, never on stem bases.
             fig.add_trace(go.Scatter(x=bases.index, y=diff, mode="markers", marker=dict(opacity=0),
                           customdata=locations, name="ALT − REF",
                           hovertemplate=f"{title} · ALT − REF<br>{chrom}:{coordinate}<br>%{{y:+.6f}}<extra></extra>"),
@@ -156,12 +157,11 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
                       font=dict(family="Arial, sans-serif",color=INK),
                       plot_bgcolor="white",paper_bgcolor="white",dragmode="zoom",
                       hovermode="closest")
-    ref_line = "━" if delta else "┄"
-    legend = (f'<span style="color:{REF}"><b>{ref_line} REF</b></span>   '
+    legend = (f'<span style="color:{REF}"><b>┄ REF</b></span>   '
               f'<span style="color:{ALT}"><b>━ ALT</b></span>   '
               f'■ {band} {start1:,}–{end1:,} · {condition_label} ({strand})')
     if delta:
-        legend += (f'   ALT − REF   <span style="color:{GAIN}"><b>▲ Gain</b></span>'
+        legend += (f'   Splicing ALT − REF   <span style="color:{GAIN}"><b>▲ Gain</b></span>'
                    f'   <span style="color:{LOSS}"><b>▼ Loss</b></span>')
     if axis.size:
         note = "○ ALT anchor · internal junction position unresolved"
