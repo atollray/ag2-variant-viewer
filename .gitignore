@@ -26,3 +26,6 @@
 !/tests/test_viewer.py
 !/tests/test_detail.py
 !/tests/test_transcripts.py
+!/ag2viewer/splicing.py
+!/ag2viewer/catalog.py
+!/ag2viewer/coverage.py
