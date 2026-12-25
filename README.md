@@ -5,6 +5,7 @@
 - **Get prediction** — run の変異・採点条件・予測窓を引き継ぎ、未取得の予測を API から取得します。
 - **RNA_SEQ gene** — 遺伝子別スコア順位表、閾値を超えた遺伝子と変異の位置図、選択した遺伝子の RNA-seq 被覆とエクソン別集計。順位表のセルをクリックすると位置図が切り替わります。
 - **Splicing** — 転写産物、REF・ALT の接合、donor・acceptor 確率、部位使用率、RNA-seq 被覆を共通の横軸で表示します。全体・注目部位・変異周辺を切り替え、図や表を保存できます。
+- **Export** — 保存済み予測を選び、PNG と検索できる画像一覧をローカルに書き出します。
 
 ## 起動
 
@@ -69,6 +70,41 @@ Splicing と RNA_SEQ gene の被覆図では、挿入点を含むときに挿入
 ## 図の表示範囲
 
 Splicing と RNA_SEQ gene の被覆図では、遺伝子全体は遺伝子長の5%（最低90 bp）、変異周辺は変異区間長（挿入・タンデム重複では挿入長）の20%（最低110 bp）を左右それぞれに加えます。Splicing の注目部位周辺は接合両端を含む区間長の20%（最低250 bp）です。余白は1 bp 単位で切り上げ、保存済みデータの範囲に収めます。注目接合は遺伝子の両側90 bpまでに両端がある接合から選びます。
+
+## 画像の一括書き出し
+
+**Export** で保存済みの全件・一覧からの選択・Get prediction の選択行・読み込み中の run から対象を選びます。旧カタログを指定するとそのデータも一覧に加わります。変異名が同じでも条件や窓が違う予測は別々に出力します。未取得の変異を含めても API は呼びません。未登録の対象は Get prediction で取得・登録し、同じ出力先で再実行してください。
+
+Plotly の PNG 化には Playwright とブラウザを使用します。Windows では既存の Edge、Chrome、Playwright の Chromium の順に試します。ほかの OS では Chromium、Chrome の順です。必要なら同じ仮想環境で `python -m playwright install chromium` を初回に実行します。`AG2_VIEWER_BROWSER` を `msedge` または `chrome` にすると指定したブラウザだけを使います。画像化はローカルの Plotly.js とオフラインのブラウザページで行います。
+
+### 画面を開かずに書き出す
+
+リポジトリのルートで実行します。最初の例は登録済みの全件から、遺伝子全体の Splicing 差分を1件につき1枚出力します。
+
+```shell
+python -m ag2viewer export --output ./figures
+python -m ag2viewer export --output ./review --run ./run --summary ./summary --targets hits --plots splicing rna coverage --regions gene focus variant --modes delta alleles --workers 2
+python -m ag2viewer export --output ./prepared --catalog ./catalog.json --case example
+```
+
+| オプション | 動作 |
+|---|---|
+| `--cache-dir` | 登録済み SQLite のあるディレクトリ。未指定なら画面と同じ場所を読み取り専用で開きます。 |
+| `--run`、`--summary`、`--targets` | run から全件 `all`、レビュー対象 `review`、閾値通過全件 `hits` を選択。後二者は summary が必要です。図のスコア・注釈は登録済みの情報を使用します。別の summary に変更した場合は先に再登録してください。 |
+| `--catalog`、`--case` | CLI で旧カタログだけを処理するには `--catalog` を明示します。`--case` は変異 ID で絞り込み、複数回指定できます。 |
+| `--plots` | `splicing` は自動選択した転写産物の統合図、`rna` は閾値通過一覧・位置図、`coverage` は RNA 首位遺伝子の既定転写産物の被覆図です。 |
+| `--regions` | `gene` は遺伝子全体、`focus` は注目部位周辺（Splicing のみ）、`variant` は変異周辺。RNA 一覧は1件に1枚です。 |
+| `--modes`、`--labels` | Splicing は `delta`（ALT − REF）、`alleles`（REF / ALT）を複数指定できます。数値は `auto`、`all`、`none` から1つ選びます。 |
+| `--scale`、`--workers` | Plotly の幅は1200 px × 倍率1〜3（既定2）。RNA 一覧は160 dpi固定。画像化の並列数は1〜4（既定1）。1でも次の図の準備と画像化を並行します。増やすとブラウザのメモリ使用量も増加します。 |
+
+### 出力と再開
+
+空のフォルダか、この機能で作成した出力先を使います。画面を別ホストで起動している場合はそのホスト上に保存されます。長時間の一括出力には CLI が便利です。
+
+- `index.html` で変異・遺伝子・転写産物 ID の検索、図の絞り込み、原寸 PNG の表示ができます。画像と一緒にフォルダごと保管してください。
+- `manifest.tsv` に対象、条件、図の設定、転写産物の表示順、処理結果と PNG のハッシュを記録します。閾値通過0件の RNA 一覧は `skipped`、未登録・注釈不足などは `error` です。`errors.tsv` は失敗のみを収録し、ほかの図の処理を続けます。エラーを含むと CLI は終了コード1を返します。
+- PNG ごとに完了記録を JSON で保存します。中断後は同じコマンドで再開できます。登録内容、出力データの記録、外部ファイルの場所・サイズ・更新時刻、描画設定と PNG のハッシュを確認し、完成済み画像を再利用します。強制再生成には `--force` を使います。各回の HTML・TSV はその回の対象で更新し、過去の別設定の画像は残ります。
+- 出力には変異 ID・座標・遺伝子名が含まれます。リポジトリ外の研究用フォルダに保存し、共有前に内容を確認してください。
 
 ## ローカルデータ
 

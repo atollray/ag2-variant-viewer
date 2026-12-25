@@ -236,10 +236,18 @@ cache = Cache(cache_directory())
 def get_page():
     acquire(cache, rna, splice)
 
+
+
+def export_page():
+    from ag2viewer.export_page import show_export
+    show_export(cache, catalog)
+
+
 get = st.Page(get_page, title="Get prediction", default=True)
 rna = st.Page(rna_page, title="RNA_SEQ gene", url_path="rna")
 splice = st.Page(splicing_page, title="Splicing", url_path="splicing")
-page = st.navigation([get,rna,splice], position="top")
+batch = st.Page(export_page, title="Export", url_path="export")
+page = st.navigation([get,rna,splice,batch], position="top")
 if page.url_path == get.url_path:
     page.run()
     st.stop()
@@ -250,6 +258,10 @@ try:
     catalog = prepared_catalog(catalog_path)
 except (OSError, ValueError, KeyError, TypeError) as exc:
     st.error(f"カタログを読み込めませんでした。{exc}")
+if page.url_path == batch.url_path:
+    page.run()
+    st.stop()
+
 for key, variant, condition in cache.library():
     catalog[key, variant] = {"label": f"{variant}　·　{condition}　·　取得済み ({key[:8]})"}
 if not catalog:
