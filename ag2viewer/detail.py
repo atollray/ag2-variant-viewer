@@ -13,6 +13,7 @@ import pyarrow.compute as pc
 import streamlit as st
 
 from .run import EYE
+from .transcripts import representative_tags
 
 
 def display_bounds(start, end, scope, *, span=None):
@@ -90,7 +91,7 @@ def annotation(path, stamp, chrom, ids):
                 parts.append(matching)
     empty = pd.DataFrame(columns=["start1", "end1", "chromosome", "strand"])
     if not parts:
-        return empty, {}
+        return empty, {}, {}
     rows = pa.Table.from_batches(parts).to_pandas()
     loci = rows.loc[rows.Feature=="gene", ["gene_id_nopatch","Chromosome","Start","End","Strand"]].copy()
     loci.columns = ["gene_id","chromosome","start1","end1","strand"]
@@ -100,7 +101,18 @@ def annotation(path, stamp, chrom, ids):
             ["gene_id_nopatch", "transcript_id"], observed=True):
         tx.setdefault(gene, {})[transcript] = [(int(a)+1, int(b)) for a,b in
             exons.sort_values("Start")[["Start","End"]].itertuples(index=False,name=None)]
-    return loci.set_index("gene_id"), tx
+    return loci.set_index("gene_id"), tx, representative_tags(rows)
+
+
+def transcript_tags(item, gene_id):
+    pred = item.get("prediction")
+    if pred is not None:
+        return pred.tags
+    # Legacy JSON stores exon coordinates only. Match versioned IDs exactly.
+    path = os.environ.get("AG2_VIEWER_ANNOTATION")
+    if not path or not Path(path).is_file():
+        return {}
+    return annotation(path, Path(path).stat().st_mtime_ns, item["chromosome"], (gene_id,))[2]
 
 
 class Prediction:
@@ -117,9 +129,10 @@ class Prediction:
             self.genes["rna_rank"] = self.genes.rna_lfc.abs().rank(method="dense", ascending=False)
         self.loci = pd.DataFrame()
         self.transcripts = {}
+        self.tags = {}
         path = path or os.environ.get("AG2_VIEWER_ANNOTATION")
         if path and Path(path).is_file() and not self.genes.empty:
-            self.loci, self.transcripts = annotation(str(path), Path(path).stat().st_mtime_ns,
+            self.loci, self.transcripts, self.tags = annotation(str(path), Path(path).stat().st_mtime_ns,
                 self.req.chromosome, tuple(sorted(set(self.genes.gene_id))))
 
     def item(self):
