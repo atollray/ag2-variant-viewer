@@ -15,7 +15,8 @@ from ag2viewer.junctions import MIN_SIGNAL, PNG_WIDTH, draw_junctions, layout_ju
 from ag2viewer.cache import Cache, cache_directory
 from ag2viewer.splice_sites import (EXTRA_PEAK_MIN, change_card, layout_site, mark_changes,
                                     signed_lines, signed_stems, site_changes)
-from ag2viewer.detail import Prediction, display_bounds, extend_tracks
+from ag2viewer.detail import Prediction, display_bounds, extend_tracks, transcript_tags
+from ag2viewer.transcripts import MANE, ordered_ids, recommend, transcript_label
 from ag2viewer.acquire import acquire, raw_panel
 from ag2viewer.run import OUTPUTS
 from viewer_style import KINDS, variant_label
@@ -38,7 +39,9 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
     sites = ("donor", "acceptor")
     layouts = {key: layout_site(changes, key, axis, bases.index, label_mode) for key in sites} if delta else {}
     site_heights = [layouts[key].height for key in sites] if delta else [60, 60]
-    heights = [54, row_height, row_height, *site_heights, 70, 85]
+    transcripts = annotation["transcripts"]
+    tags = annotation.get("tags", {})
+    heights = [20 * (1 + len(transcripts)), row_height, row_height, *site_heights, 70, 85]
     plot_height = sum(heights) + 6*14
     fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=14/plot_height,
                         row_heights=heights)
@@ -52,9 +55,16 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
                            text=title, xanchor="right", showarrow=False, align="right",
                            font=dict(size=13, color=INK))
 
-    row_title(1, "Transcripts<br>GENCODE v46")
-    for i, (name, exons) in enumerate(annotation["transcripts"].items()):
+    heading = "GENCODE v46"
+    if any(tags.get(t) == MANE for t in transcripts):
+        heading += " · ★ MANE"
+    fig.add_annotation(xref="paper", x=0, xanchor="right", xshift=-8, yref="y", y=2,
+                       text=heading, showarrow=False, font=dict(size=11, color=MUTED))
+    for i, (name, exons) in enumerate(transcripts.items()):
         y = 1-i
+        prefix = "★ " if tags.get(name) == MANE else ""
+        fig.add_annotation(xref="paper", x=0, xanchor="right", xshift=-8, yref="y", y=y,
+                           text=prefix + escape(name), showarrow=False, font=dict(size=11, color=INK))
         for a,b in axis.parts(exons[0][0], exons[-1][1]):
             fig.add_trace(go.Scatter(x=[a,b], y=[y,y], mode="lines",
                                      line=dict(color=MUTED, width=1), hoverinfo="skip"), row=1, col=1)
@@ -64,7 +74,7 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
                                          line=dict(color=INK, width=8), name=name,
                                          hovertemplate=f"{name}<br>exon {start:,}–{end:,}<extra></extra>"),
                               row=1, col=1)
-    fig.update_yaxes(range=[1.4-max(1,len(annotation["transcripts"])),1.6], visible=False, row=1, col=1)
+    fig.update_yaxes(range=[1.5-len(transcripts),2.5], visible=False, row=1, col=1)
     draw_junctions(fig, rows, axis, row_height, below, row_title)
     locations = [axis.label(x) for x in bases.index] if axis.size else None
     coordinate = "%{customdata}" if axis.size else "%{x:,.0f}"
@@ -259,6 +269,41 @@ def junction_card(label, ref, alt, location, *, usage=False):
             f'<br><small>{location}{change}</small></div>')
 
 
+def reset_transcripts(key, recommended):
+    st.session_state[key] = recommended
+
+
+def select_transcripts(item, tx, tags, focus, case):
+    if not tx:
+        st.caption("GENCODE v46 の転写産物の注釈がありません。")
+        return []
+    selection = recommend(tx, tags, item, focus)
+    key = f"splice_tx_multi_{case}_{item['splice_id']}"
+    if key not in st.session_state or not set(st.session_state[key]).issubset(tx):
+        reset_transcripts(key, selection.recommended)
+    selected = st.session_state[key]
+    summary = f"転写産物（GENCODE v46）　{len(selected)} / {len(tx)} 本を表示"
+    if focus is not None:
+        if not selection.exact:
+            summary += "　·　注目接合に一致する注釈なし"
+        elif selection.exact.intersection(selected):
+            summary += "　·　注目接合に一致"
+        else:
+            summary += "　·　注目接合に一致する転写産物は未選択"
+    options = list(dict.fromkeys(selection.recommended + ordered_ids(tx, tags)))
+    with st.expander(summary, type="compact", key=f"{key}_panel"):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            chosen = st.multiselect("転写産物（GENCODE v46）", options, key=key,
+                                    format_func=lambda t: transcript_label(t, tags, selection.matches.get(t)),
+                                    label_visibility="collapsed", placeholder="転写産物を選択")
+            st.button("推奨に戻す", key=f"{key}_reset", on_click=reset_transcripts,
+                      args=(key, selection.recommended), disabled=selected == selection.recommended)
+        st.caption("MANE Select（なければ Ensembl Canonical）を優先し、注目接合とその接合相手、"
+                   "変異とエクソンの位置関係が異なるものを追加します。"
+                   "接合の一致は隣接エクソンの両端で判定します。")
+    return chosen
+
+
 def show_joint_tracks(item):
     case=item.get("widget_id",item["case"])
     pred=item.get("prediction")
@@ -268,7 +313,7 @@ def show_joint_tracks(item):
     else:
         loci = pd.read_csv(item["directory"]/"gene-loci.tsv", sep="\t").set_index("gene_id")
         locus = loci.loc[item["splice_id"]]
-        tx=json.loads((item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig"))[item["splice_id"]]
+        tx=json.loads((item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig")).get(item["splice_id"], {})
     gene_bounds = display_bounds(locus.start1, locus.end1, "gene")
     if pred:
         frame = pred.splice_frame(item, gene_bounds)
@@ -320,12 +365,11 @@ def show_joint_tracks(item):
             st.caption("両アレルで比較できる接合がありません。")
         st.caption("注目接合は接合シグナルの絶対差で選ぶため、部位確率の最大変化点と一致しない場合があります。"
                    "統合スコア = 部位 + 使用率 + 接合 / 5。")
-    a,b=st.columns([1.3,1])
-    options=sorted(tx)
-    transcripts=a.multiselect("転写産物（GENCODE v46）",options,default=options[:2],
-                              key=f"splice_tx_multi_{case}")
-    scope=b.radio("表示範囲",["遺伝子全体","注目部位周辺","変異周辺"],horizontal=True,key=f"splice_scope_{case}")
+    tags = transcript_tags(item, item["splice_id"])
+    pair = (int(focus.left), int(focus.right)) if focus is not None else None
+    transcripts = select_transcripts(item, tx, tags, pair, case)
     with st.container(horizontal=True, vertical_alignment="bottom", gap="medium"):
+        scope=st.radio("表示範囲",["遺伝子全体","注目部位周辺","変異周辺"],horizontal=True,key=f"splice_scope_{case}")
         mode = st.segmented_control("塩基別トラック", ["REF / ALT", "ALT − REF"],
                                     default="ALT − REF", required=True, key="splice_joint_mode")
         label_modes = {"自動": "auto", "すべて": "all", "なし": "none"}
@@ -366,7 +410,7 @@ def show_joint_tracks(item):
     if focus is not None:
         matching=jview[(jview.donor==donor)&(jview.acceptor==acceptor)]
         shown=pd.concat([shown,matching]).drop_duplicates(subset=["left","right"])
-    annot={"transcripts":{t:tx[t] for t in transcripts},
+    annot={"transcripts":{t:tx[t] for t in transcripts}, "tags":tags,
            "junctions":shown.astype(object).where(shown.notna(),None).to_dict("records")}
     start,end=item["start"],item["end"]
     axis = TrackAxis.for_view(item, view)

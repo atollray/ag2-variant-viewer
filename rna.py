@@ -7,7 +7,8 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
-from ag2viewer.detail import display_bounds
+from ag2viewer.detail import display_bounds, transcript_tags
+from ag2viewer.transcripts import ordered_ids, transcript_label
 from ag2viewer.axis import TrackAxis, variant_bounds
 from rna_threshold_figure import threshold_png
 from viewer_style import ALLELE_LINES, KINDS, REF, ALT, INK, MUTED, GAIN, LOSS, GRID, variant_label
@@ -185,14 +186,19 @@ def show_region_coverage(item, gene, locus, deletion, window, case, variant_type
     pred = item.get("prediction")
     ui_key = item.get("widget_id",case)
     transcripts = (pred.transcripts if pred else json.loads(
-        (item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig")))[gene.gene_id]
+        (item["directory"]/"transcripts.json").read_text(encoding="utf-8-sig"))).get(gene.gene_id, {})
+    if not transcripts:
+        st.info("エクソン別の被覆には転写産物の注釈が必要です。")
+        return
     c1,c2,c3=st.columns(3)
     c1.metric("符号付き RNA_SEQ LFC",f"{gene.rna_lfc:+.5f}")
     c2.metric("補正後の ALT/REF 比",f"{math.exp(gene.rna_lfc):.4f}")
     c3.metric("同じ窓の順位",f"{int(gene.rna_rank)} / {gene_count}")
     a,b=st.columns([1.3,1])
     scope=b.radio("被覆の表示範囲",["遺伝子全体","変異周辺"],horizontal=True,key=f"coverage_scope_{ui_key}_{gene.gene_id}")
-    tx = a.selectbox("表示する転写産物",sorted(transcripts),key=f"tx_{ui_key}_{gene.gene_id}")
+    tags = transcript_tags(item, gene.gene_id)
+    tx = a.selectbox("表示する転写産物", ordered_ids(transcripts, tags),
+                     format_func=lambda name: transcript_label(name, tags), key=f"tx_{ui_key}_{gene.gene_id}")
     exons = transcripts[tx]
     window_start, window_end = map(int, window.split(":")[1].split("-"))
     lo, hi = display_bounds(locus.start1, locus.end1, "gene")
@@ -245,7 +251,7 @@ def show_region_coverage(item, gene, locus, deletion, window, case, variant_type
     segment = np.searchsorted(sorted(cuts), x, side="right")
     chart = view.assign(position=x).groupby([segment,(x-plot_lo)//width]).mean().set_index("position")
     bases=bases.loc[gene_lo:gene_hi]
-    st.plotly_chart(coverage_chart(chart,exons,tx,item,gene.gene_name,locus.strand,
+    st.plotly_chart(coverage_chart(chart,exons,transcript_label(tx, tags),item,gene.gene_name,locus.strand,
                                   (plot_lo, plot_hi),axis),
                     theme=None,width="stretch",config={"displaylogo":False,"toImageButtonOptions":{
                         "filename":f"{case}_{gene.gene_id}_{tx}","scale":2}})
