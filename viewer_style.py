@@ -2,12 +2,18 @@
 
 REF = "#0068C9"
 ALT = "#FF2B2B"
-GAIN = "#29B09D"
+GAIN = "#007D68"
 LOSS = "#6D3FC0"
 INK = "#31333F"
 MUTED = "#656A76"
 GRID = "#E8EAF0"
 BAND = "#E9EFF8"
+
+# Draw REF last so ALT stays visible through the gaps where the curves overlap.
+ALLELE_LINES = {
+    "ALT": dict(color=ALT, width=2.2, dash="solid"),
+    "REF": dict(color=REF, width=1.8, dash="5px,4px"),
+}
 
 
 def variant_label(variant_type):

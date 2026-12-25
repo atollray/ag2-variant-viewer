@@ -1,6 +1,7 @@
 """Adapt saved SDK arrays to the reference-coordinate views used by prepared cases."""
 import io
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,22 @@ import pyarrow.compute as pc
 import streamlit as st
 
 from .run import EYE
+
+
+def display_bounds(start, end, scope, *, span=None):
+    """Pad a 1-based inclusive interval. Round each flank up to a whole base."""
+    percent, minimum = {"gene": (5, 90), "junction": (20, 250), "variant": (20, 110)}[scope]
+    length = span if span is not None else int(end) - int(start) + 1
+    flank = max(minimum, math.ceil(length * percent / 100))
+    return int(start) - flank, int(end) + flank
+
+
+def extend_tracks(primary, extra):
+    """Extend a saved track only across overlapping or immediately adjacent bases."""
+    first, last = primary.index[0], primary.index[-1]
+    if extra.empty or extra.index[-1] < first - 1 or extra.index[0] > last + 1:
+        return primary
+    return pd.concat([extra.loc[:first-1], primary, extra.loc[last+1:]])
 
 
 @dataclass(frozen=True)
@@ -124,7 +141,7 @@ class Prediction:
                             ("SPLICE_SITES","SPLICE_SITE_USAGE","SPLICE_JUNCTIONS")])
         return item
 
-    def signals(self, name, filters, positions):
+    def signals(self, name, filters, positions, *, inserted=False):
         """Return exact observed tracks. Absent tracks stay missing in the detail view."""
         arrays = {key+"_"+a: np.full(len(positions), np.nan) for key in filters for a in ("REF","ALT")}
         available = self.status.get(name)
@@ -135,8 +152,15 @@ class Prediction:
             for allele, info in meta["alleles"].items():
                 if info["resolution"] != 1 or info["interval"] != [self.req.chromosome,self.req.start,self.req.end]:
                     raise ValueError("予測配列の座標または解像度を確認してください。")
+                if inserted and allele == "REF":
+                    continue
                 matrix = data[allele]
-                ref, alt, valid = self.edit.indices(positions, self.req.start, len(matrix))
+                if inserted:
+                    # These positions are on the native ALT axis, already past the anchor.
+                    alt = positions - self.req.start - 1
+                    valid = (alt >= 0) & (alt < len(matrix))
+                else:
+                    ref, alt, valid = self.edit.indices(positions, self.req.start, len(matrix))
                 for key, fields in filters.items():
                     col = track_column(info["tracks"], fields)
                     if col is None:
@@ -148,20 +172,23 @@ class Prediction:
                         dst[valid] = matrix[alt[valid],col]
         return arrays
 
-    def coverage(self, pos, strand):
-        return self.signals("RNA_SEQ", {"rna_seq": {"strand":strand, "endedness":"paired", **ASSAY}}, pos)
+    def coverage(self, pos, strand, *, inserted=False):
+        return self.signals("RNA_SEQ", {"rna_seq": {"strand":strand, "endedness":"paired", **ASSAY}},
+                            pos, inserted=inserted)
 
-    def splice_frame(self, item, region=False):
-        locus = self.loci.loc[item["splice_id"]]
-        lo, hi = ((item["start"]-110, item["end"]+110) if region else (locus.start1-90,locus.end1+90))
+    def splice_signals(self, pos, strand, *, inserted=False):
+        signals = self.signals("SPLICE_SITES", {t: {"strand":strand, "splice_site_type":t}
+                               for t in ("donor","acceptor")}, pos, inserted=inserted)
+        signals.update(self.signals("SPLICE_SITE_USAGE", {"splice_site_usage":{"strand":strand,**ASSAY}},
+                                    pos, inserted=inserted))
+        signals.update(self.coverage(pos, strand, inserted=inserted))
+        return signals
+
+    def splice_frame(self, item, bounds):
+        lo, hi = bounds
         pos = np.arange(max(lo,self.req.start+1), min(hi,self.req.end)+1, dtype=np.int64)
-        strand = item["strand"]
-        signals = self.signals("SPLICE_SITES",{t:{"strand":strand,"splice_site_type":t} for t in
-                                                ("donor","acceptor")},pos)
-        signals.update(self.signals("SPLICE_SITE_USAGE", {"splice_site_usage":{"strand":strand,**ASSAY}},pos))
-        signals.update(self.coverage(pos,strand))
-        frame = pd.DataFrame(signals,index=pd.Index(pos,name="position_1based"))
-        return frame, self.junctions(strand,lo,hi)
+        signals = self.splice_signals(pos, item["strand"])
+        return pd.DataFrame(signals,index=pd.Index(pos,name="position_1based"))
 
     def junctions(self,strand,lo,hi):
         rows = {}

@@ -17,6 +17,9 @@
 !/ag2viewer/predict.py
 !/ag2viewer/run.py
 !/ag2viewer/detail.py
+!/ag2viewer/axis.py
+!/ag2viewer/junctions.py
+!/ag2viewer/splice_sites.py
 !/ag2viewer/acquire.py
 !/tests/
 !/tests/test_viewer.py
