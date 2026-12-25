@@ -7,3 +7,4 @@ alphagenome==2.0.0
 filelock>=4.2.1,<5
 pyarrow>=20
 pyfaidx>=0.9,<1
+playwright>=1.50,<2

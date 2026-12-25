@@ -12,7 +12,6 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
-import streamlit as st
 
 from .run import EYE
 from .transcripts import representative_tags
@@ -86,7 +85,10 @@ def gene_batches(path, stamp):
     index = {}
     with pa.memory_map(path, "r") as file:
         schema = pa.ipc.open_file(file).schema
-        opts = pa.ipc.IpcReadOptions(included_fields=[schema.get_field_index("gene_id_nopatch")])
+        column = schema.get_field_index("gene_id_nopatch")
+        if column < 0:
+            raise ValueError("GENCODE 注釈に gene_id_nopatch がありません。")
+        opts = pa.ipc.IpcReadOptions(included_fields=[column])
         reader = pa.ipc.open_file(file, options=opts)
         for i in range(reader.num_record_batches):
             for gene in pc.unique(reader.get_batch(i).column(0)).to_pylist():
@@ -94,7 +96,7 @@ def gene_batches(path, stamp):
     return index
 
 
-@st.cache_data(show_spinner=False, max_entries=32)
+@lru_cache(maxsize=32)
 def annotation(path, stamp, chrom, ids):
     index = gene_batches(path, stamp)
     batches = sorted({i for gene in ids for i in index.get(gene, ())})

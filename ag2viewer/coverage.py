@@ -67,6 +67,7 @@ def coverage_chart(view, exons, transcript, item, symbol, strand, bounds, axis):
                       legend=dict(orientation="h",y=1.02,yanchor="bottom",x=1,xanchor="right"),
                       hovermode="closest" if axis.size else "x unified",paper_bgcolor="white",plot_bgcolor="white",
                       font=dict(family="Arial, sans-serif",color=INK))
+    fig.update_layout(template='none')
     return fig
 
 

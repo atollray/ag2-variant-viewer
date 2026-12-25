@@ -1,12 +1,12 @@
 """Shared, full-resolution splicing preparation and Plotly rendering."""
 import json
 from dataclasses import dataclass
+from functools import lru_cache
 from html import escape
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-import streamlit as st
 from plotly.subplots import make_subplots
 
 from viewer_style import (
@@ -175,6 +175,7 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
         fig.add_annotation(xref="paper", yref="paper", x=1, y=1, xanchor="right", yanchor="bottom",
                            yshift=9, text=f"Junction labels: {labeled} of {total} · all eligible arcs shown",
                            showarrow=False, font=dict(size=11, color=MUTED))
+    fig.update_layout(template='none')
     return fig, labeled, total
 
 
@@ -183,7 +184,7 @@ def read_joint(src):
     return _read_joint(src, stamps)
 
 
-@st.cache_data(max_entries=4, show_spinner=False)
+@lru_cache(maxsize=2)
 def _read_joint(src, stamps):
     with np.load(src/"tracks.npz") as data:
         frame = pd.DataFrame({k:data[k] for k in data.files if k!="pos"},index=data["pos"])

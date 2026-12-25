@@ -31,10 +31,15 @@ def identity(request: Request):
 
 
 class Cache:
-    def __init__(self, directory):
+    def __init__(self, directory, *, read_only=False):
         self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = self.directory / "predictions.sqlite3"
+        self.read_only = read_only
+        if read_only:
+            if not self.db.is_file():
+                raise FileNotFoundError(self.db)
+            return
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         with closing(self.connect()) as conn, conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS library (
                 id TEXT, variant TEXT, genes TEXT, cutoff REAL, annotation TEXT,
@@ -46,6 +51,8 @@ class Cache:
                 PRIMARY KEY(id, output), FOREIGN KEY(id) REFERENCES requests(id))""")
 
     def connect(self):
+        if self.read_only:
+            return sqlite3.connect(self.db.resolve().as_uri() + "?mode=ro", uri=True, timeout=60)
         return sqlite3.connect(self.db, timeout=60)
 
     def status(self, request):
@@ -108,6 +115,18 @@ class Cache:
         with closing(self.connect()) as conn:
             return [(key, variant, json.loads(spec)["condition"]) for key, variant, spec in conn.execute(
                 "SELECT id,variant,specification FROM library JOIN requests USING(id) ORDER BY library.rowid")]
+
+    def export_metadata(self, entry):
+        """Read output revisions and score provenance without touching the prediction blobs."""
+        with closing(self.connect()) as conn:
+            row = conn.execute("""SELECT specification,genes,cutoff,annotation FROM library
+                JOIN requests USING(id) WHERE id=? AND variant=?""", entry).fetchone()
+            if row is None:
+                raise KeyError("No saved prediction")
+            outputs = conn.execute("SELECT output,digest,fetched FROM outputs WHERE id=? ORDER BY output",
+                                   (entry[0],)).fetchall()
+        spec, genes, cutoff, annotation = row
+        return json.loads(spec), (genes, cutoff, outputs), annotation
 
     def saved(self, entry):
         with closing(self.connect()) as conn:
