@@ -11,7 +11,7 @@ import pandas as pd
 from ag2viewer.axis import TrackAxis, variant_bounds
 from ag2viewer.junctions import AUTO_HEIGHT, PEAK, layout_junctions
 from ag2viewer.cache import Cache
-from ag2viewer.splice_sites import change_card, mark_changes, signed_lines, signed_stems, site_changes
+from ag2viewer.splice_sites import change_card, layout_site, mark_changes, signed_lines, signed_stems, site_changes
 from viewer_style import GAIN, LOSS
 from ag2viewer.detail import Prediction, changed_alleles, display_bounds, extend_tracks, track_column, variant_span
 from ag2viewer.predict import archive
@@ -50,11 +50,56 @@ class SpliceSiteTests(unittest.TestCase):
         from plotly.subplots import make_subplots
         changes = site_changes(self.frame, 12, 16)
         fig = make_subplots()
-        mark_changes(fig,1,changes,"donor",TrackAxis(13,4),pd.Index([17,18]))
+        layout = layout_site(changes, "donor", TrackAxis(13,4), pd.Index([17,18]), "auto")
+        mark_changes(fig, 1, layout)
         self.assertEqual(len(fig.data), 1)
         self.assertEqual(fig.data[0].x[0], 18)
         self.assertEqual(fig.data[0].marker.symbol, "triangle-up")
         self.assertIn(">14<", fig.layout.annotations[0].text)
+
+    def test_extra_peaks_are_local_signed_and_inclusive(self):
+        # The first/last samples are padding. Two equal samples make a plateau.
+        frame = pd.DataFrame({
+            "donor_REF": [.0, .2, .2, .2, .2, .2, .2, .2, .2, .2, .2],
+            "donor_ALT": [1., .3, .2, .8, .8, .5, .2, .29999, .2, .21, 1.],
+            "acceptor_REF": [.8, .8, .8, .8, .8, .8, .8, .8, .8, .8, .8],
+            "acceptor_ALT": [1., .8, .4, .8, .7, np.nan, .1, .8, .8, .85, .8],
+        }, index=range(10,21))
+        changes = site_changes(frame, 11, 19, include_extra=True)
+        self.assertEqual([c for c in changes if not c.additional], site_changes(frame, 11, 19))
+        self.assertEqual([(c.site,c.direction,c.position) for c in changes if c.additional],
+                         [("donor","gain",11),("acceptor","loss",12),("acceptor","loss",14)])
+        self.assertEqual([c.position for c in changes if not c.additional], [13,None,19,16])
+
+    def test_gaps_and_ties_do_not_merge_or_duplicate_extra_peaks(self):
+        frame = self.frame.copy()
+        frame["donor_REF"] = 0.
+        frame["donor_ALT"] = [.6, .6, np.nan, .6, .1, .55]
+        frame["acceptor_ALT"] = np.nan
+        changes = site_changes(frame, 11, 16, include_extra=True)
+        self.assertEqual([(c.position, c.additional) for c in changes if c.position is not None],
+                         [(11,False), (14,True), (16,True)])
+        close = layout_site(changes,"donor",TrackAxis(),pd.Index([11,14,15]),"auto")
+        self.assertEqual([p[0].position for p in close.points], [11,14])
+        self.assertTrue(all(p[2] for p in close.points))
+
+    def test_dense_labels_keep_markers_and_recompute_on_zoom(self):
+        from ag2viewer.splice_sites import SiteChange
+        peaks = [SiteChange("donor","gain",500+2*k,0.,.9-.01*k,additional=k>0)
+                 for k in range(12)]
+        def draw(mode, start=1, end=10000):
+            return layout_site(peaks, "donor", TrackAxis(), pd.RangeIndex(start,end+1), mode)
+        auto, full = draw("auto"), draw("all")
+        self.assertEqual([p[:2] for p in auto.points], [p[:2] for p in full.points])
+        self.assertEqual(len(auto.points), len(peaks))
+        self.assertTrue(all(p[2] for p in auto.points[:2]))
+        self.assertTrue(any(p[2] is None for p in auto.points))
+        self.assertTrue(all(p[2] for p in full.points))
+        self.assertGreater(full.height,auto.height)
+        self.assertEqual(draw("none").points, [])
+        zoom = draw("auto",501,506)
+        self.assertEqual([p[1] for p in zoom.points], [502,504,506])
+        self.assertTrue(all(p[2] and p[0].additional for p in zoom.points))
 
     def test_signed_tracks_preserve_gaps_and_split_at_zero(self):
         x, y = [1,2,3,4,5,6], np.array([1.,-3.,np.nan,0.,2.,0.])

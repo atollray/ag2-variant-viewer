@@ -13,7 +13,8 @@ import streamlit as st
 from ag2viewer.axis import TrackAxis, variant_bounds
 from ag2viewer.junctions import MIN_SIGNAL, PNG_WIDTH, draw_junctions, layout_junctions
 from ag2viewer.cache import Cache, cache_directory
-from ag2viewer.splice_sites import change_card, mark_changes, signed_lines, signed_stems, site_changes
+from ag2viewer.splice_sites import (EXTRA_PEAK_MIN, change_card, layout_site, mark_changes,
+                                    signed_lines, signed_stems, site_changes)
 from ag2viewer.detail import Prediction, display_bounds, extend_tracks
 from ag2viewer.acquire import acquire, raw_panel
 from ag2viewer.run import OUTPUTS
@@ -34,8 +35,10 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
     band = variant_label(KINDS[item["kind"]])
     rows, row_height, below, labeled, total = layout_junctions(
         annotation["junctions"], axis, first, last, maximum, label_mode, focus=(donor, acceptor))
-    site_height = 86 if delta else 60
-    heights = [54, row_height, row_height, site_height, site_height, 70, 85]
+    sites = ("donor", "acceptor")
+    layouts = {key: layout_site(changes, key, axis, bases.index, label_mode) for key in sites} if delta else {}
+    site_heights = [layouts[key].height for key in sites] if delta else [60, 60]
+    heights = [54, row_height, row_height, *site_heights, 70, 85]
     plot_height = sum(heights) + 6*14
     fig = make_subplots(rows=7, cols=1, shared_xaxes=True, vertical_spacing=14/plot_height,
                         row_heights=heights)
@@ -66,7 +69,7 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
     locations = [axis.label(x) for x in bases.index] if axis.size else None
     coordinate = "%{customdata}" if axis.size else "%{x:,.0f}"
     for row,(key,title) in enumerate(TRACKS.items(),4):
-        is_site = key in ("donor","acceptor")
+        is_site = key in sites
         if delta and is_site:
             title = f"{key.title()} gain / loss"
         row_title(row, title)
@@ -83,8 +86,8 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
                           customdata=locations, name="ALT − REF",
                           hovertemplate=f"{title} · ALT − REF<br>{chrom}:{coordinate}<br>%{{y:+.6f}}<extra></extra>"),
                           row=row,col=1)
-            if is_site and label_mode != "none":
-                mark_changes(fig, row, changes, key, axis, bases.index)
+            if is_site:
+                mark_changes(fig, row, layouts[key])
         else:
             points.update(donor=[donor], acceptor=[acceptor])
             for name, line in ALLELE_LINES.items():
@@ -107,14 +110,19 @@ def tracks_figure(bases, annotation, delta, label_mode, item, donor, acceptor, a
             mark(row,pos,y,s,xanchor="right" if is_donor else "left",
                  xshift=-6 if is_donor else 6, yanchor="bottom",
                  font=dict(color=color if delta else INK,size=11), bgcolor="rgba(255,255,255,.85)")
-        if key!="rna_seq":
+        if key!="rna_seq" and not (delta and is_site):
             fig.update_yaxes(range=[-1.22,1.22] if delta else [-.05,1.28],
                              tickvals=[-1,0,1] if delta else [0,1],row=row,col=1)
     fig.update_yaxes(showgrid=True,gridcolor=GRID,zerolinecolor="#CFD3DB",
                      tickfont=dict(size=10,color=MUTED),fixedrange=True)
     axis.decorate(fig, item, first, last, 7)
+    extra = [label for layout in layouts.values() for change, _, label in layout.points if change.additional]
+    title = f"{gene} · Allele-specific tracks"
+    if extra:
+        printed = sum(label is not None for label in extra)
+        title += f"   ·   ○ Additional site peaks |Δ| ≥ {EXTRA_PEAK_MIN:.2f} ({printed}/{len(extra)} labeled)"
     fig.update_layout(height=plot_height+115,margin=dict(l=145,r=26,t=60,b=55),showlegend=False,
-                      title=dict(text=f"{gene} · Allele-specific tracks",x=.012,xanchor="left",y=.99,
+                      title=dict(text=title,x=.012,xanchor="left",y=.99,
                                  font=dict(size=14,color=MUTED)),
                       font=dict(family="Arial, sans-serif",color=INK),
                       plot_bgcolor="white",paper_bgcolor="white",dragmode="zoom",
@@ -281,7 +289,7 @@ def show_joint_tracks(item):
     chrom,strand=item["chromosome"],item["strand"]
     gene=item["splice_gene"]
     sites, usage, junc = item["components"]
-    changes = site_changes(frame, int(locus.start1), int(locus.end1))
+    changes = site_changes(frame, int(locus.start1), int(locus.end1), include_extra=True)
     partial = frame.index[0] > locus.start1 or frame.index[-1] < locus.end1
     extent = "遺伝子内の保存範囲のみ" if partial else "遺伝子内"
     st.html(
@@ -293,7 +301,7 @@ def show_joint_tracks(item):
         f'{escape(item["condition_label"])}　·　{escape(strand)} 鎖</div>'
         f'<div class="site-title"><span>部位確率の最大変化（{extent}）</span>'
         '<span>ALT − REF　·　両アレルを比較できる塩基のみ</span></div>'
-        '<div class="site-cards">'+''.join(change_card(c, chrom) for c in changes)+'</div>')
+        '<div class="site-cards">'+''.join(change_card(c, chrom) for c in changes if not c.additional)+'</div>')
     # Keep the focus anchored to the original gene neighborhood as the display expands.
     focus_lo, focus_hi = int(locus.start1) - 90, int(locus.end1) + 90
     paired = junctions.loc[(junctions.left >= focus_lo) & (junctions.right <= focus_hi)].dropna(subset=["ALT − REF"])
@@ -323,7 +331,7 @@ def show_joint_tracks(item):
         label_modes = {"自動": "auto", "すべて": "all", "なし": "none"}
         label_choice = st.segmented_control("数値表示", list(label_modes), default="自動", required=True,
                                             key="splice_joint_label_mode",
-                                            help="自動では表示範囲ごとに配置を計算し、密集時だけ接合の数値を絞ります。弧は全件残ります。")
+                                            help="自動では表示範囲ごとに配置を計算し、密集時だけ接合と追加ピークの数値を絞ります。弧とピークの印は残ります。")
     if focus is not None:
         left, right = int(focus.left), int(focus.right)
     else:
@@ -374,7 +382,8 @@ def show_joint_tracks(item):
                     "toImageButtonOptions":{"filename":f"{item['case']}_{gene}_splicing",
                                             "width":PNG_WIDTH,"height":fig.layout.height,"scale":2}})
     if mode == "ALT − REF":
-        st.caption("青緑は増加、紫は低下。Donor・Acceptorの▲▼は、表示範囲内にある上部の最大変化点です。"
+        st.caption("青緑は増加、紫は低下。▲▼は遺伝子内の最大変化点。"
+                   f"○はそれ以外で |ALT − REF| ≥ {EXTRA_PEAK_MIN:.2f} の局所ピークです（表示用の基準）。"
                    "Gain は部位確率の上昇を示し、新しい接合の成立を意味しません。")
     if labeled < total:
         st.caption(f"接合の数値は {total} 組中 {labeled} 組を表示。注目接合と、REF・ALTの差が大きい接合を優先しています。")
