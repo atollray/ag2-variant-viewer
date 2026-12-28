@@ -3,6 +3,10 @@
 !/.gitignore
 !/LICENSE
 !/README.md
+!/docs/
+!/docs/plots.md
+!/docs/export.md
+!/docs/legacy-catalog.md
 !/app.py
 !/requirements.txt
 !/rna.py
