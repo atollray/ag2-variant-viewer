@@ -3,14 +3,15 @@ import io
 import json
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
-import streamlit as st
 
 from .run import EYE
 from .transcripts import representative_tags
@@ -78,15 +79,38 @@ def variant_span(req, edit, fasta=None):
     return "INSERTION", max(1, anchor), max(1, anchor)
 
 
-@st.cache_data(show_spinner=False, max_entries=32)
+@lru_cache(maxsize=2)
+def gene_batches(path, stamp):
+    """Index only the gene ID column. A gene can span several record batches."""
+    index = {}
+    with pa.memory_map(path, "r") as file:
+        schema = pa.ipc.open_file(file).schema
+        column = schema.get_field_index("gene_id_nopatch")
+        if column < 0:
+            raise ValueError("GENCODE 注釈に gene_id_nopatch がありません。")
+        opts = pa.ipc.IpcReadOptions(included_fields=[column])
+        reader = pa.ipc.open_file(file, options=opts)
+        for i in range(reader.num_record_batches):
+            for gene in pc.unique(reader.get_batch(i).column(0)).to_pylist():
+                index.setdefault(gene, []).append(i)
+    return index
+
+
+@lru_cache(maxsize=32)
 def annotation(path, stamp, chrom, ids):
+    index = gene_batches(path, stamp)
+    batches = sorted({i for gene in ids for i in index.get(gene, ())})
     parts = []
     with pa.memory_map(path, "r") as file:
-        reader = pa.ipc.open_file(file)
-        for i in range(reader.num_record_batches):
+        columns = {"Chromosome", "Start", "End", "Strand", "Feature", "gene_id_nopatch", "transcript_id", "tag"}
+        schema = pa.ipc.open_file(file).schema
+        fields = [i for i, name in enumerate(schema.names) if name in columns]
+        reader = pa.ipc.open_file(file, options=pa.ipc.IpcReadOptions(included_fields=fields))
+        wanted = pa.array(ids)
+        for i in batches:
             batch = reader.get_batch(i)
             matching = batch.filter(pc.and_(pc.equal(batch["Chromosome"], chrom),
-                                          pc.is_in(batch["gene_id_nopatch"], value_set=pa.array(ids))))
+                                          pc.is_in(batch["gene_id_nopatch"], value_set=wanted)))
             if matching.num_rows:
                 parts.append(matching)
     empty = pd.DataFrame(columns=["start1", "end1", "chromosome", "strand"])
@@ -117,6 +141,7 @@ def transcript_tags(item, gene_id):
 
 class Prediction:
     def __init__(self, cache, entry):
+        self._native = {}
         self.cache = cache
         self.entry = entry
         self.req, rows, self.threshold, path = cache.saved(entry)
@@ -154,35 +179,49 @@ class Prediction:
                             ("SPLICE_SITES","SPLICE_SITE_USAGE","SPLICE_JUNCTIONS")])
         return item
 
-    def signals(self, name, filters, positions, *, inserted=False):
-        """Return exact observed tracks. Absent tracks stay missing in the detail view."""
-        arrays = {key+"_"+a: np.full(len(positions), np.nan) for key in filters for a in ("REF","ALT")}
-        available = self.status.get(name)
-        if not available or not available[0]:
-            return arrays
-        with np.load(io.BytesIO(self.cache.load(self.req,name)), allow_pickle=False) as data:
+    def _read_native(self, name):
+        """Keep only relevant observed columns, never the whole decompressed matrix."""
+        result = {}
+        if not self.status.get(name, (False,))[0]:
+            return result
+        with np.load(io.BytesIO(self.cache.load(self.req, name)), allow_pickle=False) as data:
             meta = json.loads(str(data["metadata"]))
             for allele, info in meta["alleles"].items():
-                if info["resolution"] != 1 or info["interval"] != [self.req.chromosome,self.req.start,self.req.end]:
+                if info["resolution"] != 1 or info["interval"] != [self.req.chromosome, self.req.start, self.req.end]:
                     raise ValueError("予測配列の座標または解像度を確認してください。")
-                if inserted and allele == "REF":
+                tracks = info["tracks"]
+                indices = {i for i, track in enumerate(tracks) if track.get("imputation_mode") == "observed"
+                           and (name == "SPLICE_SITES" or all(track.get(k) == v for k, v in ASSAY.items()))
+                           and (name != "RNA_SEQ" or track.get("endedness") == "paired")}
+                if indices:
+                    matrix = data[allele]
+                    result[allele] = tracks, {i: matrix[:, i].copy() for i in indices}
+                    del matrix
+        return result
+
+    def signals(self, name, filters, positions, *, inserted=False):
+        """Project native columns into the requested region. Missing tracks stay NaN."""
+        if name not in self._native:
+            self._native[name] = self._read_native(name)
+        arrays = {key+"_"+a: np.full(len(positions), np.nan) for key in filters for a in ("REF","ALT")}
+        for allele, (tracks, columns) in self._native[name].items():
+            if inserted and allele == "REF":
+                continue
+            width = len(next(iter(columns.values())))
+            if inserted:
+                alt = positions - self.req.start - 1
+                valid = (alt >= 0) & (alt < width)
+            else:
+                ref, alt, valid = self.edit.indices(positions, self.req.start, width)
+            for key, fields in filters.items():
+                col = track_column(tracks, fields)
+                if col is None:
                     continue
-                matrix = data[allele]
-                if inserted:
-                    # These positions are on the native ALT axis, already past the anchor.
-                    alt = positions - self.req.start - 1
-                    valid = (alt >= 0) & (alt < len(matrix))
+                dst = arrays[key+"_"+allele]
+                if allele == "REF":
+                    dst[:] = columns[col][ref]
                 else:
-                    ref, alt, valid = self.edit.indices(positions, self.req.start, len(matrix))
-                for key, fields in filters.items():
-                    col = track_column(info["tracks"], fields)
-                    if col is None:
-                        continue
-                    dst = arrays[key+"_"+allele]
-                    if allele=="REF":
-                        dst[:] = matrix[ref,col]
-                    else:
-                        dst[valid] = matrix[alt[valid],col]
+                    dst[valid] = columns[col][alt[valid]]
         return arrays
 
     def coverage(self, pos, strand, *, inserted=False):
@@ -190,6 +229,12 @@ class Prediction:
                             pos, inserted=inserted)
 
     def splice_signals(self, pos, strand, *, inserted=False):
+        # These three independent NPZ members dominate first display latency.
+        missing = [name for name in ("RNA_SEQ", "SPLICE_SITES", "SPLICE_SITE_USAGE")
+                   if name not in self._native and self.status.get(name, (False,))[0]]
+        if len(missing) > 1:
+            with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+                self._native.update(zip(missing, pool.map(self._read_native, missing), strict=True))
         signals = self.signals("SPLICE_SITES", {t: {"strand":strand, "splice_site_type":t}
                                for t in ("donor","acceptor")}, pos, inserted=inserted)
         signals.update(self.signals("SPLICE_SITE_USAGE", {"splice_site_usage":{"strand":strand,**ASSAY}},

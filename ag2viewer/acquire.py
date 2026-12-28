@@ -115,6 +115,7 @@ def acquire(cache, rna_page, splice_page):
         st.session_state.pop("source_run", None)
         st.session_state.pop("last_batch", None)
         st.session_state.pop("overview", None)
+        st.session_state.pop("export_selection", None)
         st.session_state.run_number = st.session_state.get("run_number", 0) + 1
         try:
             if not run_path.strip():
@@ -136,6 +137,7 @@ def acquire(cache, rna_page, splice_page):
         mode = st.radio("選択範囲", [REVIEW, HITS, ALL], horizontal=True)
     rows, genes = selection_table(run, cache, mode)
     if rows.empty:
+        st.session_state.pop("export_selection", None)
         st.info("この範囲には候補がありません。")
         return
 
@@ -156,6 +158,7 @@ def acquire(cache, rna_page, splice_page):
         targets = [single_target(rows)]
     else:
         st.caption(f"取得対象 {len(targets)} 件を選択中")
+    st.session_state.export_selection = targets
     if genes is not None:
         panel = st.expander("該当遺伝子の詳細", on_change="rerun")
         if panel.open:

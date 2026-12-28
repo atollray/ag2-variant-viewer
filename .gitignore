@@ -26,3 +26,13 @@
 !/tests/test_viewer.py
 !/tests/test_detail.py
 !/tests/test_transcripts.py
+!/ag2viewer/splicing.py
+!/ag2viewer/catalog.py
+!/ag2viewer/coverage.py
+!/ag2viewer/render.py
+!/ag2viewer/sources.py
+!/ag2viewer/export.py
+!/ag2viewer/figures.py
+!/ag2viewer/__main__.py
+!/ag2viewer/export_page.py
+!/tests/test_export.py

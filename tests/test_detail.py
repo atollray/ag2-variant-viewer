@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -295,9 +296,36 @@ class DetailTests(unittest.TestCase):
             pred=Prediction(Cache(Path(tmp)),entry)
             self.assertEqual(pred.threshold,0.5)
             self.assertEqual(pred.genes.iloc[0].rna_rank,1)
-            bases=pred.coverage(np.arange(3,8),"-")
+            with patch.object(pred.cache, "load", wraps=pred.cache.load) as load:
+                bases=pred.coverage(np.arange(3,8),"-")
+                pred.splice_signals(np.arange(2, 7), "-")
+                native = pred.coverage(np.arange(1, 4), "-", inserted=True)
+                np.testing.assert_equal(native["rna_seq_ALT"], [0, 1, 2])
+                self.assertTrue(np.isnan(native["rna_seq_REF"]).all())
+                self.assertEqual(load.call_count, 1)
             np.testing.assert_equal(bases["rna_seq_ALT"],[2,np.nan,np.nan,3,4])
             np.testing.assert_equal(bases["rna_seq_REF"],[2,3,4,5,6])
             j=pred.junctions("-",1,10).iloc[0]
             self.assertEqual((j.donor,j.acceptor,j.REF),(8,3,3.5))
             self.assertTrue(np.isnan(j.ALT))
+
+class AnnotationTests(unittest.TestCase):
+    def test_gene_across_batches_and_chromosomes(self):
+        import pyarrow as pa
+        from ag2viewer.detail import annotation
+        from ag2viewer.transcripts import MANE
+
+        rows = pa.table(dict(gene_id_nopatch=["x", "g", "g", "g", "g"],
+                             Chromosome=["2", "1", "1", "1", "2"],
+                             Feature=["gene", "gene", "transcript", "exon", "exon"],
+                             Start=[2, 10, 10, 11, 1], End=[3, 30, 30, 19, 3],
+                             Strand=["+"] * 5, transcript_id=["", "", "t.1", "t.1", "t.1"],
+                             tag=["", "", "MANE_Select", "", ""]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "a.feather")
+            with pa.OSFile(path, "wb") as sink, pa.ipc.new_file(sink, rows.schema) as writer:
+                writer.write_table(rows, max_chunksize=1)
+            loci, tx, tags = annotation(path, 1, "1", ("g",))
+            self.assertEqual(loci.loc["g"].start1, 11)
+            self.assertEqual(tx["g"]["t.1"], [(12, 19)])
+            self.assertEqual(tags, {"t.1": MANE})

@@ -60,6 +60,15 @@ class RunTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             run.request("example", "failed", self.win)
 
+    def test_export_targets_match_the_acquisition_request(self):
+        from ag2viewer.sources import run_targets
+        run = read_run(self.root, self.summary)
+        targets = list(run_targets(run, "all"))
+        self.assertEqual([t.condition for t in targets], [EYE, "other"])
+        self.assertEqual(list(run_targets(run, "review")), targets[:1])
+        self.assertEqual(list(run_targets(run, "hits")), targets[:1])
+        self.assertEqual(targets[0].key, identity(run.request("example", EYE, self.win))[0])
+
     def test_review_is_condition_specific(self):
         run = read_run(self.root, self.summary)
         self.assertEqual(run.candidates.requested_condition.tolist(), [EYE])
